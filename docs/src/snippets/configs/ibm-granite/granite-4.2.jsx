@@ -228,5 +228,21 @@ export const config = {
         "--port {{PORT}}",
       ],
     },
+    {
+      match: { hw: "arc_b", variant: "30b", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--tp 4",
+        "--mem-fraction-static 0.8",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
   ],
 };
