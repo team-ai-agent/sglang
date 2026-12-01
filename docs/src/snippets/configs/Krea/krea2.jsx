@@ -11,6 +11,12 @@ export const config = (() => {
     const env = [];
     const warnings = [];
     const errors = [];
+    if (s.hw === "arc_b") {
+      gpus = 2;
+      t = { tp_size: 2, ulysses_degree: 1, ring_degree: 1 };
+      flags.splice(1, 0, "--num-gpus 2", "--tp-size 2", "--dit-layerwise-offload true", "--attention-backend fa");
+      return { flags, gpus, topology: t, env, warnings, errors };
+    }
     gpus = Number(s.gpus_per_node);
     flags.splice(1, 0, "--num-gpus " + gpus);
     if (gpus === 2) {
@@ -37,8 +43,11 @@ export const config = (() => {
   };
   const config = {
     modelName: "Krea-2",
-    supportedHardware: ["h200", "cuda"],
-    hardware: [{ id: "cuda", label: "NVIDIA CUDA", vram: "", vendor: "nvidia" }],
+    supportedHardware: ["h200", "cuda", "arc_b"],
+    hardware: [
+      { id: "cuda", label: "NVIDIA CUDA", vram: "", vendor: "nvidia" },
+      { id: "arc_b", label: "BMG", vram: "24GB", vendor: "intel" },
+    ],
     groupHardware: false,
     matchDims: [],
     overlayDims: [
@@ -56,6 +65,7 @@ export const config = (() => {
         id: "parallel",
         title: "Parallelism",
         scope: "serve",
+        showWhen: (s) => s.hw !== "arc_b",
         default: "sp",
         options: [
           { id: "sp", label: "Ulysses" },
@@ -67,7 +77,7 @@ export const config = (() => {
       defaultSelection: defaults,
       resource: {
         limits: { nodes: { min: 1, max: 1 }, gpus_per_node: { min: 1, max: 4 } },
-        verifiedRecipes: ["h200", "cuda"].map((hw) => {
+        verifiedRecipes: ["h200", "cuda", "arc_b"].map((hw) => {
           const s = { ...defaults, hw };
           const p = plan(s);
           return {
