@@ -131,7 +131,7 @@ test("legacy image hardware, precision and checkpoint choices remain available",
   const edit = get("/Qwen-Image/Qwen-Image-Edit.mdx");
   const zimage = get("/Z-Image/Z-Image-Turbo.mdx");
   assert.equal(flux.supportedHardware.length, 11);
-  assert.equal(qwen.supportedHardware.length, 10);
+  assert.equal(qwen.supportedHardware.length, 11);
   assert.equal(edit.supportedHardware.length, 8);
   assert.equal(zimage.supportedHardware.length, 10);
   assert.ok(resolve(flux, { hw: "arc_b", version: "flux2-dev", gpus_per_node: 4 }).flags.includes("--tp-size 4"));
