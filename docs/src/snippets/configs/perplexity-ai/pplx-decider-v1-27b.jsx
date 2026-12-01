@@ -109,8 +109,7 @@ export const config = {
             disable: { hw: ["h200", "xeon"] },
             disableReason: "trtllm_mha is a Blackwell (SM100) kernel" },
           { id: "triton", label: "Triton", flags: ["--attention-backend triton"],
-            disable: { hw: ["xeon"] },
-            disableReason: "Triton attention backend is not supported on Intel Xeon CPUs" },
+            disable: { hw: ["xeon"] } },
         ],
       },
       {
@@ -119,11 +118,9 @@ export const config = {
         options: [
           { id: "auto", label: "Auto" },
           { id: "triton", label: "Triton", flags: ["--linear-attn-prefill-backend triton"],
-            disable: { hw: ["xeon"] },
-            disableReason: "Triton GDN kernel is not supported on Intel Xeon CPUs" },
+            disable: { hw: ["xeon"] } },
           { id: "flashinfer", label: "FlashInfer", flags: ["--linear-attn-prefill-backend flashinfer"],
-            disable: { hw: ["xeon"] },
-            disableReason: "FlashInfer GDN kernel requires an NVIDIA GPU" },
+            disable: { hw: ["xeon"] } },
         ],
       },
       {
@@ -135,8 +132,7 @@ export const config = {
         options: [
           { id: "bf16", label: "BF16 (checkpoint)" },
           { id: "fp8", label: "FP8 at load (shifts probabilities)", flags: ["--quantization fp8"],
-            disable: { hw: ["xeon"] },
-            disableReason: "Load-time FP8 quantization is not supported for this model on Intel Xeon CPUs" },
+            disable: { hw: ["xeon"] } },
         ],
       },
     ],
@@ -180,7 +176,6 @@ export const config = {
         "--model-path {{MODEL_NAME}}",
         "--device cpu",
         "--disable-overlap-schedule",
-        "--dtype bfloat16",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],

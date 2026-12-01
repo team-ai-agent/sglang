@@ -58,8 +58,6 @@ export const LLaDA21Deployment = () => {
     args.push(`--max-running-requests 1`);
     if (hardware === 'xeon') {
       args.push(`--disable-decode-cuda-graph`);
-      args.push(`--disable-prefill-cuda-graph`);
-      args.push(`--attention-backend intel_amx`);
     } else if (hardware === 'h100' || hardware === 'h200' || hardware === 'b200' || hardware === 'b300') {
       args.push(`--attention-backend flashinfer`);
     }

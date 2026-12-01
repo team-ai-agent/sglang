@@ -478,7 +478,6 @@ sgl-eval run gsm8k \\
         "--device cpu",
         "--disable-overlap-schedule",
         "--tp 4",
-        "--dtype bfloat16",
         "--reasoning-parser auto",
         "--tool-call-parser auto",
         "--host {{HOST_IP}}",

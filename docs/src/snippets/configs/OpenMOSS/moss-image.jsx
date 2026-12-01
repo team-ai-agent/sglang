@@ -15,8 +15,8 @@ export const config = {
       description: "Auto uses the model's memory policy. Resident weights need room for activations too.",
       options: [
         { id: "auto", label: "Auto", recommended: true },
-        { id: "resident", label: "Resident", flags: ["--component-residency all=resident"], disabled: (s) => s.hw === "xeon", disableReason: "Component residency overrides are for GPU memory management." },
-        { id: "offload", label: "Layerwise offload", flags: ["--component-residency transformer=layerwise-offload,text_encoder=layerwise-offload"], disabled: (s) => s.hw === "xeon", disableReason: "Layerwise offload is for GPU memory management." },
+        { id: "resident", label: "Resident", flags: ["--component-residency all=resident"], disabled: (s) => s.hw === "xeon" },
+        { id: "offload", label: "Layerwise offload", flags: ["--component-residency transformer=layerwise-offload,text_encoder=layerwise-offload"], disabled: (s) => s.hw === "xeon" },
       ],
     },
     {

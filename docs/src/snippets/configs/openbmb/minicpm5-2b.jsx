@@ -62,7 +62,6 @@ export const config = {
         {
           id: "dspark", label: "DSPARK",
           disabled: (sel) => sel.hw === "xeon",
-          disableReason: "DSpark speculative decoding is not validated on Xeon",
           // Verbatim from the model card's DSpark command, including
           // `--trust-remote-code`: the base checkpoint is plain Llama and does
           // not need it, the draft checkpoint's config does. gamma = 7, so the

@@ -69,10 +69,9 @@ sglang serve lerobot/pi05_libero_base \
   --port 30000
 ```
 
-On Intel Xeon CPUs, disable `torch.compile` to avoid cold-start CPU Inductor compilation overhead:
+On Intel Xeon CPUs:
 
 ```bash Command
-TORCH_COMPILE_DISABLE=1 \
 SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu \
 sglang serve lerobot/pi05_base \
   --model-type diffusion \
@@ -81,7 +80,6 @@ sglang serve lerobot/pi05_base \
 ```
 
 ```bash Command
-TORCH_COMPILE_DISABLE=1 \
 SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu \
 sglang serve lerobot/pi05_libero_base \
   --model-type diffusion \

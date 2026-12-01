@@ -60,7 +60,6 @@ const config = {
         {
           id: "offload", label: "CPU offload",
           disabled: (s) => s.hw === "xeon",
-          disableReason: "CPU offload is for GPU memory management; Intel Xeon CPUs already run in host memory.",
           flags: (s) => ["rtx4090", "rtx5090"].includes(s.hw) && Number(s.gpus_per_node) === 1 && effectiveAttention(s) === platformAttention(s) && s.precision === "native" && s.execution === "eager"
             && ["text", "edit"].includes(s.mode) && Number(s.outputs) === 1 && (!s.batching || s.batching === "off")
             ? ["--performance-mode manual", "--component-residency text_encoder=layerwise-offload"]
@@ -73,7 +72,6 @@ const config = {
         {
           id: "all_offload", label: "All components layerwise",
           disabled: (s) => s.hw === "xeon",
-          disableReason: "Layerwise offload is for GPU memory management; Intel Xeon CPUs already run in host memory.",
           flags: ["--performance-mode manual", "--layerwise-offload-components all"],
           soft: true, softReason: "Full-checkpoint 512px editing passed on B200, including TP2 with spatial VAE decode; this HTTP recipe is unverified.",
           description: "Streams repeated blocks in the DiT, Qwen3-VL, and VAE. Uses more host-device transfers to reduce device memory.",
@@ -96,13 +94,11 @@ const config = {
         {
           id: "fa", label: "FlashAttention", flags: ["--attention-backend fa"],
           disabled: (s) => s.hw === "xeon",
-          disableReason: "FlashAttention requires a CUDA GPU.",
           description: "Exact attention with a fused kernel. This runtime falls back to Torch SDPA on RTX PRO 6000, RTX 5090, and DGX Spark.",
         },
         {
           id: "cudnn", label: "cuDNN SDPA", flags: ["--attention-backend dynamic_cudnn_sdpa"],
           disabled: (s) => s.hw === "xeon",
-          disableReason: "cuDNN SDPA requires an NVIDIA GPU.",
           soft: (s) => !config.commandBuilder.resource.verifiedRecipes.some((r) => r.hw === s.hw && r.placement === s.placement && r.attentions.includes("cudnn") && Number(s.gpus_per_node) === r.gpus_per_node),
           softReason: "This hardware and placement combination has not completed HTTP verification with cuDNN SDPA.",
           description: "Exact attention through cuDNN on Blackwell. Floating-point reduction order can differ from FlashAttention.",
@@ -116,7 +112,6 @@ const config = {
         {
           id: "sage", label: "SageAttention", flags: ["--attention-backend sage_attn"],
           disabled: (s) => s.hw === "xeon",
-          disableReason: "SageAttention requires a CUDA GPU.",
           soft: true, softReason: "CLI smoke test passed; image and alpha quality need workload-specific validation.",
           description: "Approximate attention; requires the SageAttention dependency.",
         },
@@ -132,47 +127,47 @@ const config = {
         { id: "native", label: "Native BF16 / FP32", recommended: true },
         {
           id: "fp8_dit", label: "Online FP8 DiT", flags: ["--component-quantizations.transformer fp8"],
-          disabled: (s) => s.hw === "xeon", disableReason: "Quantized diffusion recipes are not validated on Intel Xeon CPUs.",
+          disabled: (s) => s.hw === "xeon",
           soft: true, softReason: "Online FP8 passed 1024px/40-step generation and editing on one resident B200. Other hardware, alpha, and feature combinations remain unverified.",
         },
         {
           id: "fp8_encoder", label: "Online FP8 encoder", flags: ["--component-quantizations.text_encoder fp8"],
-          disabled: (s) => s.hw === "xeon", disableReason: "Quantized diffusion recipes are not validated on Intel Xeon CPUs.",
+          disabled: (s) => s.hw === "xeon",
           soft: true, softReason: "Online encoder FP8 passed 1024px/40-step generation and editing on one resident B200. It changes conditioning and output pixels.",
         },
         {
           id: "fp8_both", label: "Online FP8 DiT + encoder", flags: ["--component-quantizations.transformer fp8", "--component-quantizations.text_encoder fp8"],
-          disabled: (s) => s.hw === "xeon", disableReason: "Quantized diffusion recipes are not validated on Intel Xeon CPUs.",
+          disabled: (s) => s.hw === "xeon",
           soft: true, softReason: "Online FP8 for both components passed generation, editing, and transparent output on one resident B200. Quality depends on the workload.",
         },
         {
           id: "serialized_fp8_dit", label: "Serialized FP8 DiT", flags: ['--component-paths.transformer "{{FP8_DIT_PATH}}"'],
-          disabled: (s) => s.hw === "xeon", disableReason: "Quantized diffusion recipes are not validated on Intel Xeon CPUs.",
+          disabled: (s) => s.hw === "xeon",
           soft: true, softReason: "A tensorwise E4M3FN component export passed 1024px/40-step generation, editing, and transparent output on B200. Validate your exported checkpoint's quality.",
         },
         {
           id: "serialized_fp8_encoder", label: "Serialized FP8 encoder", flags: ['--component-paths.text_encoder "{{FP8_ENCODER_PATH}}"'],
-          disabled: (s) => s.hw === "xeon", disableReason: "Quantized diffusion recipes are not validated on Intel Xeon CPUs.",
+          disabled: (s) => s.hw === "xeon",
           soft: true, softReason: "A tensorwise E4M3FN language encoder export passed generation, editing, and transparent output on B200; vision weights retain native precision.",
         },
         {
           id: "serialized_fp8_both", label: "Serialized FP8 DiT + encoder", flags: ['--component-paths.transformer "{{FP8_DIT_PATH}}"', '--component-paths.text_encoder "{{FP8_ENCODER_PATH}}"'],
-          disabled: (s) => s.hw === "xeon", disableReason: "Quantized diffusion recipes are not validated on Intel Xeon CPUs.",
+          disabled: (s) => s.hw === "xeon",
           soft: true, softReason: "Exported components passed 1024px/40-step generation, editing, and transparent output on B200. All-component offload matched resident pixels after the vision RoPE fix; TP2 changes numerical results. Validate your exported checkpoint's quality.",
         },
         {
           id: "gguf_dit", label: "GGUF DiT", flags: ['--component-weights-paths.transformer "{{GGUF_DIT_PATH}}"'],
-          disabled: (s) => s.hw === "xeon", disableReason: "Quantized diffusion recipes are not validated on Intel Xeon CPUs.",
+          disabled: (s) => s.hw === "xeon",
           soft: true, softReason: "A Q4_0 DiT export passed 1024px/40-step generation, editing, and transparent output on B200. Other exports and hardware need validation.",
         },
         {
           id: "gguf_encoder", label: "GGUF encoder", flags: ['--component-weights-paths.text_encoder "{{GGUF_ENCODER_PATH}}"'],
-          disabled: (s) => s.hw === "xeon", disableReason: "Quantized diffusion recipes are not validated on Intel Xeon CPUs.",
+          disabled: (s) => s.hw === "xeon",
           soft: true, softReason: "A native-name Q4_0 language encoder export passed generation, editing, and transparent output on B200; vision weights retain native precision.",
         },
         {
           id: "gguf_both", label: "GGUF DiT + encoder", flags: ['--component-weights-paths.transformer "{{GGUF_DIT_PATH}}"', '--component-weights-paths.text_encoder "{{GGUF_ENCODER_PATH}}"'],
-          disabled: (s) => s.hw === "xeon", disableReason: "Quantized diffusion recipes are not validated on Intel Xeon CPUs.",
+          disabled: (s) => s.hw === "xeon",
           soft: true, softReason: "Combined Q4_0 exports passed 1024px/40-step generation, editing, and transparent output on B200. GGUF reduces weight memory; output quality and speed depend on the export and workload.",
         },
         {
@@ -204,8 +199,8 @@ const config = {
       default: "auto",
       options: [
         { id: "auto", label: "Auto", recommended: true },
-        { id: "replicate", label: "Replicate", flags: ["--encoder-parallel replicate"], disabled: (s) => s.hw === "xeon", disableReason: "Multi-GPU encoder parallelism is not used on Intel Xeon CPUs.", soft: true, softReason: "Explicit replication has not been verified for this server recipe." },
-        { id: "fold", label: "Fold", flags: ["--encoder-parallel fold"], disabled: (s) => s.hw === "xeon", disableReason: "Multi-GPU encoder parallelism is not used on Intel Xeon CPUs.", soft: true, softReason: "Native encoder TP and full-checkpoint TP2 × SP2 editing passed on B200. Requires node-local P2P; this HTTP recipe is unverified." },
+        { id: "replicate", label: "Replicate", flags: ["--encoder-parallel replicate"], disabled: (s) => s.hw === "xeon", soft: true, softReason: "Explicit replication has not been verified for this server recipe." },
+        { id: "fold", label: "Fold", flags: ["--encoder-parallel fold"], disabled: (s) => s.hw === "xeon", soft: true, softReason: "Native encoder TP and full-checkpoint TP2 × SP2 editing passed on B200. Requires node-local P2P; this HTTP recipe is unverified." },
       ],
     },
     {
@@ -245,7 +240,6 @@ const config = {
         {
           id: "bcg", label: "Breakable CUDA Graph",
           disabled: (s) => s.hw === "xeon",
-          disableReason: "Breakable CUDA Graph requires an NVIDIA CUDA GPU.",
           flags: (s) => ["--enable-breakable-cuda-graph true", `--warmup-resolutions ${s.resolution || "1024"}x${s.resolution || "1024"}`],
           soft: true, softReason: "Unmatched condition-prefix shapes run eagerly. Keep eager execution for the recommended recipes.",
           description: "Captures the selected resolution. Condition-prefix shapes must also match warmup; text buckets alone do not ensure replay.",
