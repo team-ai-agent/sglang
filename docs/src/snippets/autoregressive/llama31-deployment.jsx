@@ -73,7 +73,7 @@ export const Llama31Deployment = () => {
         ...options.category,
         items: options.category.items.map(item => ({
           ...item,
-          disabled: values.hardware === 'arc_b' && item.id !== 'instruct'
+          disabled: false
         }))
       },
       quantization: {
@@ -132,7 +132,6 @@ export const Llama31Deployment = () => {
       }
       if (optionName === 'hardware' && value === 'arc_b') {
         next.modelsize = '8b';
-        next.category = 'instruct';
         next.quantization = 'bf16';
         next.optimization = 'basic';
       }
