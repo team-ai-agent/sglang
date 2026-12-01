@@ -13,16 +13,17 @@ export const LagunaXS2Deployment = () => {
       title: 'Hardware Platform',
       items: [
         { id: 'h200', label: 'H200', default: true },
-        { id: 'b200', label: 'B200/GB200', default: false }
+        { id: 'b200', label: 'B200/GB200', default: false },
+        { id: 'arc_b', label: 'BMG', default: false }
       ]
     },
     quantization: {
       name: 'quantization',
       title: 'Quantization',
-      items: [
+      getDynamicItems: (vals) => [
         { id: 'bf16',  label: 'BF16',  default: true },
         { id: 'fp8',   label: 'FP8',   default: false },
-        { id: 'nvfp4', label: 'NVFP4', default: false }
+        { id: 'nvfp4', label: 'NVFP4', default: false, disabled: vals.hardware === 'arc_b' }
       ]
     },
     reasoning: {
@@ -44,9 +45,9 @@ export const LagunaXS2Deployment = () => {
     dpAttention: {
       name: 'dpAttention',
       title: 'DP Attention',
-      items: [
+      getDynamicItems: (vals) => [
         { id: 'disabled', label: 'Disabled', subtitle: 'Low Latency',     default: true },
-        { id: 'enabled',  label: 'Enabled',  subtitle: 'High Throughput', default: false }
+        { id: 'enabled',  label: 'Enabled',  subtitle: 'High Throughput', default: false, disabled: vals.hardware === 'arc_b' }
       ]
     }
   };
@@ -117,15 +118,23 @@ export const LagunaXS2Deployment = () => {
     const modelId = modelByQuant[quantization];
     if (!modelId) return `# Error: Unknown quantization: ${quantization}`;
 
-    const tp = 8;
+    const tp = hardware === 'arc_b' ? (quantization === 'fp8' ? 2 : 4) : 8;
     const lines = [
       'sglang serve \\',
       `  --model-path ${modelId} \\`,
-      `  --tp ${tp} \\`,
-      '  --trust-remote-code'
     ];
+    if (hardware === 'arc_b') {
+      lines.push('  --device xpu \\');
+      lines.push('  --attention-backend intel_xpu \\');
+    }
+    lines.push(`  --tp ${tp} \\`);
+    lines.push('  --trust-remote-code');
+    if (hardware === 'arc_b') {
+      lines[lines.length - 1] += ' \\';
+      lines.push('  --mem-fraction-static 0.8');
+    }
 
-    if (dpAttention === 'enabled') {
+    if (dpAttention === 'enabled' && hardware !== 'arc_b') {
       lines[lines.length - 1] += ' \\';
       lines.push(`  --attn-dp-size ${tp}`);
     }
