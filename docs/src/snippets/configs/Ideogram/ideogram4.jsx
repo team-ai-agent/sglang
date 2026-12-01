@@ -8,20 +8,16 @@ export const config = (() => {
       instant: "fal/ideogram-v4-instant",
     })[s.checkpoint || "nf4"];
   const plan = (s) => {
-    const flags = [
-      "--model-path " + modelOf(s),
-      ...(s.hw === "arc_b"
-        ? ["fast", "instant"].includes(s.checkpoint)
-          ? ["--dit-layerwise-offload", "--port {{PORT}}"]
-          : ["--port {{PORT}}"]
-        : ["--num-gpus 1", "--performance-mode auto", "--port {{PORT}}"]),
-    ];
+    const flags = ["--model-path " + modelOf(s), ...["--num-gpus 1", "--performance-mode auto", "--port {{PORT}}"]];
+    if (s.hw === "arc_b" && ["fast", "instant"].includes(s.checkpoint)) {
+      flags.splice(flags.length - 1, 0, "--dit-layerwise-offload");
+    }
     let gpus = 1;
     let t = { tp_size: 1, ulysses_degree: 1, ring_degree: 1 };
     const env = [];
     const warnings = [];
     const errors = [];
-    if (s.hw !== "arc_b") env.push("HF_TOKEN=$HF_TOKEN");
+    env.push("HF_TOKEN=$HF_TOKEN");
     if (s.checkpoint === "nvfp4" && s.hw !== "b200")
       errors.push("The documented NVFP4 recipe requires Blackwell; select B200.");
     if (s.checkpoint === "fast")

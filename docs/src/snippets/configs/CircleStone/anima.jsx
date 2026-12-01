@@ -6,6 +6,7 @@ export const config = {
     { id: "dgx-spark", label: "DGX Spark", vram: "128GB unified", vendor: "blackwell" },
     { id: "arc_b", label: "BMG", vram: "24GB", vendor: "intel" },
   ],
+  runModes: (s) => (s.hw === "arc_b" ? ["python"] : ["python", "docker"]),
   groupHardware: false,
   matchDims: [],
   overlayDims: [

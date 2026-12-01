@@ -202,20 +202,10 @@ export const config = {
       return {
         match: { hw: s.hw }, nnodes: Number(s.nodes), verified: false,
         flags: [
-          "--model-path {{MODEL_NAME}}",
-          ...(s.hw !== "arc_b" || Number(s.gpus_per_node) > 1
-            ? [
-                `--num-gpus ${Number(s.gpus_per_node)}`,
-                `--tp-size ${topology.tp_size}`,
-                `--ulysses-degree ${topology.ulysses_degree}`,
-                `--ring-degree ${topology.ring_degree}`,
-              ]
-            : []),
-          "--performance-mode speed",
-          `--attention-backend ${attention}`,
-          "--warmup-mode off",
-          "--host {{HOST_IP}}",
-          "--port {{PORT}}",
+          "--model-path {{MODEL_NAME}}", `--num-gpus ${Number(s.gpus_per_node)}`,
+          `--tp-size ${topology.tp_size}`, `--ulysses-degree ${topology.ulysses_degree}`,
+          `--ring-degree ${topology.ring_degree}`, "--performance-mode speed",
+          `--attention-backend ${attention}`, "--warmup-mode off", "--host {{HOST_IP}}", "--port {{PORT}}",
           ...(streamingDit && Number(s.prefetch) !== 1 ? [`--dit-offload-prefetch-size ${s.prefetch}`] : []),
           ...(streamingDit && Number(s.resident_layers) !== 0 ? [`--dit-layerwise-resident-layers ${s.resident_layers}`] : []),
         ],
