@@ -19,7 +19,7 @@ export const config = (() => {
     const warnings = [];
     const errors = [];
     if (s.hw === "arc_b") {
-      if (s.checkpoint === "droid") {
+      if (s.checkpoint === "droid" || s.checkpoint === "nano") {
         gpus = 2;
         t = { tp_size: 2, ulysses_degree: 1, ring_degree: 1 };
         flags.push("--num-gpus 2", "--tp-size 2");
@@ -59,7 +59,7 @@ export const config = (() => {
         scope: "base",
         default: "nano",
         options: [
-          { id: "nano", label: "Cosmos3-Nano", showWhen: (s) => s.hw !== "arc_b" },
+          { id: "nano", label: "Cosmos3-Nano" },
           { id: "super", label: "Cosmos3-Super", showWhen: (s) => s.hw !== "arc_b" },
           { id: "t2i", label: "Cosmos3-Super-Text2Image", showWhen: (s) => s.hw !== "arc_b" },
           { id: "i2v", label: "Cosmos3-Super-Image2Video", showWhen: (s) => s.hw !== "arc_b" },
