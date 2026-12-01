@@ -187,16 +187,21 @@ export const Qwen3Deployment = () => {
       };
     }
 
-    // If model doesn't have thinking variants (or 30B BF16 on BMG where only base is verified), disable non-base category options
-    if (
-      (currentModelConfig && !currentModelConfig.hasThinkingVariants) ||
-      (values.hardware === 'arc_b' && values.modelsize === '30b' && values.quantization === 'bf16')
-    ) {
+    // If model doesn't have thinking variants, disable non-base category options
+    if (currentModelConfig && !currentModelConfig.hasThinkingVariants) {
       options.category = {
         ...baseOptions.category,
         items: baseOptions.category.items.map(item => ({
           ...item,
           disabled: item.id !== 'base'
+        }))
+      };
+    } else if (values.hardware === 'arc_b' && values.modelsize === '30b' && values.quantization === 'bf16') {
+      options.category = {
+        ...baseOptions.category,
+        items: baseOptions.category.items.map(item => ({
+          ...item,
+          disabled: item.id === 'thinking'
         }))
       };
     }
@@ -245,12 +250,12 @@ export const Qwen3Deployment = () => {
         if (newValues.modelsize === '235b') {
           newValues.modelsize = '32b';
         }
-        if (newValues.modelsize === '30b' && newValues.quantization === 'bf16') {
+        if (newValues.modelsize === '30b' && newValues.quantization === 'bf16' && newValues.category === 'thinking') {
           newValues.category = 'base';
         }
       }
 
-      if (newValues.hardware === 'arc_b' && newValues.modelsize === '30b' && newValues.quantization === 'bf16') {
+      if (newValues.hardware === 'arc_b' && newValues.modelsize === '30b' && newValues.quantization === 'bf16' && newValues.category === 'thinking') {
         newValues.category = 'base';
       }
 
