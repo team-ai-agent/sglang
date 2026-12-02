@@ -18,7 +18,14 @@ export const config = (() => {
     const env = [];
     const warnings = [];
     const errors = [];
+    const isSuper = s.checkpoint.startsWith("super") || ["t2i", "i2v", "t2i4", "i2v4"].includes(s.checkpoint);
     if (s.hw === "arc_b") {
+      if (isSuper) {
+        gpus = 8;
+        t = { tp_size: 8, ulysses_degree: 1, ring_degree: 1 };
+        flags.push("--num-gpus 8", "--tp-size 8");
+        return { flags, gpus, topology: t, env, warnings, errors, summary: "8 GPUs / TP 8" };
+      }
       if (s.checkpoint === "droid" || s.checkpoint === "nano") {
         gpus = 2;
         t = { tp_size: 2, ulysses_degree: 1, ring_degree: 1 };
@@ -28,7 +35,7 @@ export const config = (() => {
       flags.push("--num-gpus 1");
       return { flags, gpus, topology: t, env, warnings, errors, summary: "1 GPU / runtime auto parallelism" };
     }
-    gpus = s.checkpoint.startsWith("super") || ["t2i", "i2v", "t2i4", "i2v4"].includes(s.checkpoint) ? 4 : 1;
+    gpus = isSuper ? 4 : 1;
     t.ulysses_degree = gpus;
     flags.push("--num-gpus " + gpus);
     return { flags, gpus, topology: t, env, warnings, errors, summary: gpus + " GPUs / runtime auto parallelism" };
@@ -60,21 +67,21 @@ export const config = (() => {
         default: "nano",
         options: [
           { id: "nano", label: "Cosmos3-Nano" },
-          { id: "super", label: "Cosmos3-Super", showWhen: (s) => s.hw !== "arc_b" },
-          { id: "t2i", label: "Cosmos3-Super-Text2Image", showWhen: (s) => s.hw !== "arc_b" },
-          { id: "i2v", label: "Cosmos3-Super-Image2Video", showWhen: (s) => s.hw !== "arc_b" },
+          { id: "super", label: "Cosmos3-Super" },
+          { id: "t2i", label: "Cosmos3-Super-Text2Image" },
+          { id: "i2v", label: "Cosmos3-Super-Image2Video" },
           { id: "droid", label: "Cosmos3-Nano-Policy-DROID" },
           { id: "edge", label: "Cosmos3-Edge" },
           { id: "edge_droid", label: "Cosmos3-Edge-Policy-DROID" },
-          { id: "t2i4", label: "Cosmos3-Super-Text2Image-4Step", showWhen: (s) => s.hw !== "arc_b" },
-          { id: "i2v4", label: "Cosmos3-Super-Image2Video-4Step", showWhen: (s) => s.hw !== "arc_b" },
+          { id: "t2i4", label: "Cosmos3-Super-Text2Image-4Step" },
+          { id: "i2v4", label: "Cosmos3-Super-Image2Video-4Step" },
         ],
       },
     ],
     commandBuilder: {
       defaultSelection: defaults,
       resource: {
-        limits: { nodes: { min: 1, max: 1 }, gpus_per_node: { min: 1, max: 4 } },
+        limits: { nodes: { min: 1, max: 1 }, gpus_per_node: { min: 1, max: 8 } },
         verifiedRecipes: ["cuda", "arc_b"].map((hw) => {
           const s = { ...defaults, hw };
           const p = plan(s);
@@ -94,7 +101,8 @@ export const config = (() => {
           if (!config.supportedHardware.includes(s.hw)) errors.push("Choose a listed hardware platform.");
           if (Number(s.nodes) !== 1) errors.push("This recipe covers one node.");
           const count = Number(s.gpus_per_node);
-          if (!Number.isInteger(count) || count < 1 || count > 4)
+          const maxGpus = s.hw === "arc_b" ? 8 : 4;
+          if (!Number.isInteger(count) || count < 1 || count > maxGpus)
             errors.push("Choose an integer GPU count within the documented limits.");
           if (Number(s.gpus_per_node) !== p.gpus) errors.push("This recipe requires " + p.gpus + " GPUs / node.");
           if (["tp_size", "ulysses_degree", "ring_degree"].some((key) => Number(t[key]) !== p.topology[key]))
