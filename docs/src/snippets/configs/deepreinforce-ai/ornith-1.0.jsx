@@ -7,7 +7,11 @@
 export const config = {
   modelName: "Ornith-1.0",
 
-  supportedHardware: ["h100", "h200"],
+  supportedHardware: ["h100", "h200", "arc_b"],
+  hardware: [
+    { id: "arc_b", label: "BMG", vram: "24GB", vendor: "intel" },
+  ],
+  runModes: (s) => s.hw === "arc_b" ? ["python"] : ["python", "docker"],
 
   variants: [
     { id: "397b", label: "397B", subtitle: "MoE" },
@@ -72,6 +76,7 @@ export const config = {
   // not baked into the cells. Both ids are registered in the SGLang parser
   // registries and match the model's Qwen3.5 chat template.
   playgroundFeatures: {
+    normalizeDeltas: (deltas, derived, base) => base.hw === "arc_b" ? {} : deltas,
     parsers: {
       items: [
         { id: "reasoning", label: "Reasoning Parser", flag: "--reasoning-parser qwen3" },
@@ -194,6 +199,40 @@ export const config = {
         "--tp 1",
         "--context-length 262144",
         "--mem-fraction-static 0.85",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "35b", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model-path deepreinforce-ai/Ornith-1.0-35B",
+        "--served-model-name {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--linear-attn-backend intel_xpu",
+        "--page-size 1",
+        "--tp 4",
+        "--mem-fraction-static 0.8",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "35b", quant: "fp8", strategy: "balanced", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model-path deepreinforce-ai/Ornith-1.0-35B-FP8",
+        "--served-model-name {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--linear-attn-backend intel_xpu",
+        "--page-size 1",
+        "--tp 2",
+        "--mem-fraction-static 0.8",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
