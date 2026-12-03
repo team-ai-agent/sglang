@@ -37,7 +37,8 @@ export const Llama31Deployment = () => {
       title: 'Quantization',
       items: [
         { id: 'bf16', label: 'BF16', default: true },
-        { id: 'fp8', label: 'FP8', default: false }
+        { id: 'fp8', label: 'FP8', default: false },
+        { id: 'w8a8', label: 'W8A8', subtitle: 'INT8', default: false }
       ]
     },
     toolcall: {
@@ -66,7 +67,7 @@ export const Llama31Deployment = () => {
         ...options.modelsize,
         items: options.modelsize.items.map(item => ({
           ...item,
-          disabled: (values.hardware === 'xeon' || values.hardware === 'arc_b') && item.id !== '8b'
+          disabled: values.hardware === 'arc_b' && item.id !== '8b'
         }))
       },
       category: {
@@ -80,7 +81,11 @@ export const Llama31Deployment = () => {
         ...options.quantization,
         items: options.quantization.items.map(item => ({
           ...item,
-          disabled: (values.hardware === 'xeon' && item.id === 'fp8') || (values.hardware === 'arc_b' && item.id !== 'bf16')
+          disabled:
+            (values.hardware === 'xeon' && item.id === 'fp8') ||
+            (values.hardware === 'arc_b' && item.id !== 'bf16') ||
+            (item.id === 'w8a8' &&
+              !(values.hardware === 'xeon' && values.modelsize === '8b' && values.category === 'instruct'))
         }))
       },
       optimization: {
@@ -126,15 +131,25 @@ export const Llama31Deployment = () => {
     setValues(prev => {
       const next = { ...prev, [optionName]: value };
       if (optionName === 'hardware' && value === 'xeon') {
-        next.modelsize = '8b';
         next.quantization = 'bf16';
         next.optimization = 'basic';
+      }
+      if (optionName === 'hardware' && value !== 'xeon' && next.quantization === 'w8a8') {
+        next.quantization = 'bf16';
       }
       if (optionName === 'hardware' && value === 'arc_b') {
         next.modelsize = '8b';
         next.category = 'instruct';
         next.quantization = 'bf16';
         next.optimization = 'basic';
+      }
+      if (
+        next.hardware === 'xeon' &&
+        (optionName === 'modelsize' || optionName === 'category') &&
+        next.quantization === 'w8a8' &&
+        (next.modelsize !== '8b' || next.category !== 'instruct')
+      ) {
+        next.quantization = 'bf16';
       }
       return next;
     });
@@ -147,7 +162,7 @@ export const Llama31Deployment = () => {
     const isAMD = hardware === 'mi300x' || hardware === 'mi325x' || hardware === 'mi355x';
 
     const isXeon = hardware === 'xeon';
-    const effectiveModelSize = isXeon ? '8b' : modelsize;
+    const effectiveModelSize = hardware === 'arc_b' ? '8b' : modelsize;
 
     // Model size mapping
     const sizeMap = {
@@ -160,7 +175,9 @@ export const Llama31Deployment = () => {
 
     // Determine model path
     let modelPath;
-    if (quantization === 'fp8' && category === 'instruct' && !isXeon && hardware !== 'arc_b') {
+    if (isXeon && quantization === 'w8a8' && effectiveModelSize === '8b' && category === 'instruct') {
+      modelPath = 'RedHatAI/Meta-Llama-3.1-8B-Instruct-quantized.w8a8';
+    } else if (quantization === 'fp8' && category === 'instruct' && !isXeon && hardware !== 'arc_b') {
       if (effectiveModelSize === '405b') {
         // Meta official FP8 for 405B
         modelPath = `meta-llama/Llama-3.1-${sizeToken}${categorySuffix}-FP8`;
@@ -200,7 +217,7 @@ export const Llama31Deployment = () => {
         : amdTpConfig[hardware][effectiveModelSize].bf16;
     } else if (isXeon) {
       // Intel Xeon CPU TP configuration
-      tpSize = 3;
+      tpSize = (effectiveModelSize === '8b' && quantization !== 'w8a8') ? 3 : 6;
     } else if (hardware === 'arc_b') {
       tpSize = 1;
     } else {
