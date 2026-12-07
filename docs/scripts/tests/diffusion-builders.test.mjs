@@ -132,8 +132,11 @@ test("legacy image hardware, precision and checkpoint choices remain available",
   const zimage = get("/Z-Image/Z-Image-Turbo.mdx");
   assert.equal(flux.supportedHardware.length, 11);
   assert.equal(qwen.supportedHardware.length, 10);
-  assert.equal(edit.supportedHardware.length, 8);
+  assert.equal(edit.supportedHardware.length, 9);
   assert.equal(zimage.supportedHardware.length, 10);
+  const editBmg = resolve(edit, { hw: "arc_b" });
+  assert.ok(editBmg.flags.includes("--dit-layerwise-offload true"));
+  assert.ok(editBmg.env.includes("SGLANG_DIFFUSION_PLATFORM_OVERRIDE=xpu"));
   assert.ok(resolve(flux, { hw: "arc_b", version: "flux2-dev", gpus_per_node: 4 }).flags.includes("--tp-size 4"));
   assert.ok(resolve(flux, { hw: "a2", version: "flux2-dev", gpus_per_node: 2 }).flags.includes("--tp-size 2"));
   assert.ok(

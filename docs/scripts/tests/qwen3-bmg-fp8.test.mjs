@@ -46,6 +46,7 @@ test('commands match the current base for non-XPU and original BMG BF16 selectio
       for (const item of option.items.filter((item) =>
         !item.disabled &&
         !(hardware.id === 'arc_b' && name === 'quantization' && item.id !== 'bf16') &&
+        !(hardware.id === 'arc_b' && name === 'category' && item.id !== 'base') &&
         !(hardware.id === 'arc_b' && name === 'modelsize' && !['30b', '32b'].includes(item.id)))) {
         visit(index + 1, { ...selection, [name]: item.id });
       }

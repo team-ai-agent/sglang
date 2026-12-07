@@ -12,7 +12,8 @@ export const Qwen3NextDeployment = () => {
         { id: 'mi325x', label: 'MI325X', default: false },
         { id: 'mi355x', label: 'MI355X', default: false },
         { id: 'a3', label: 'A3', default: false },
-        { id: 'xeon', label: 'Xeon', default: false }
+        { id: 'xeon', label: 'Xeon', default: false },
+        { id: 'arc_b', label: 'BMG', default: false }
       ]
     },
     modelsize: {
@@ -37,10 +38,15 @@ export const Qwen3NextDeployment = () => {
       title: 'Thinking Capabilities',
       getDynamicItems: (values) => values.hardware === 'a3'
         ? [{ id: 'instruct', label: 'Instruct', subtitle: 'General Purpose', default: true }]
-        : [
-            { id: 'instruct', label: 'Instruct', subtitle: 'General Purpose', default: true },
-            { id: 'thinking', label: 'Thinking', subtitle: 'Reasoning / CoT', default: false }
-          ],
+        : values.hardware === 'arc_b' && values.quantization === 'fp8'
+          ? [
+              { id: 'instruct', label: 'Instruct', subtitle: 'General Purpose', default: false, disabled: true, disabledReason: 'Only Thinking FP8 is validated on BMG' },
+              { id: 'thinking', label: 'Thinking', subtitle: 'Reasoning / CoT', default: true }
+            ]
+          : [
+              { id: 'instruct', label: 'Instruct', subtitle: 'General Purpose', default: true },
+              { id: 'thinking', label: 'Thinking', subtitle: 'Reasoning / CoT', default: false }
+            ],
       commandRule: (value) => value === 'thinking' ? '--reasoning-parser qwen3' : null
     },
     toolcall: {
@@ -60,7 +66,7 @@ export const Qwen3NextDeployment = () => {
     speculative: {
       name: 'speculative',
       title: 'Speculative Decoding',
-      condition: (values) => values.hardware !== 'xeon' && values.hardware !== 'a3',
+      condition: (values) => values.hardware !== 'xeon' && values.hardware !== 'a3' && values.hardware !== 'arc_b',
       items: [
         { id: 'disabled', label: 'Disabled', default: true },
         { id: 'enabled', label: 'Enabled', default: false }
@@ -72,7 +78,7 @@ export const Qwen3NextDeployment = () => {
     mambaCache: {
       name: 'mambaCache',
       title: 'Mamba Radix Cache',
-      condition: (values) => values.hardware !== 'xeon' && values.hardware !== 'a3',
+      condition: (values) => values.hardware !== 'xeon' && values.hardware !== 'a3' && values.hardware !== 'arc_b',
       items: [
         { id: 'v1', label: 'V1', default: true },
         { id: 'v2', label: 'V2', default: false }
@@ -93,7 +99,8 @@ export const Qwen3NextDeployment = () => {
       mi325x: { tp: 2, ep: 0, bf16: true, fp8: true },
       mi355x: { tp: 2, ep: 0, bf16: true, fp8: true },
       a3: { tp: 2, ep: 0, w8a8: true },
-      xeon: { tp: 3, ep: 0, bf16: true, fp8: true }
+      xeon: { tp: 3, ep: 0, bf16: true, fp8: true },
+      arc_b: { tp: 8, fp8Tp: 4, ep: 0, bf16: true, fp8: true }
     }
   };
 
@@ -202,6 +209,10 @@ export const Qwen3NextDeployment = () => {
       return `${npuSetup.join('\n')}\n\n${npuEnv.map((env) => `export ${env}`).join('\n')}\n\npython3 -m sglang.launch_server \\\n${npuFlags.map((flag) => `  ${flag}`).join(' \\\n')}`;
     }
 
+    if (hardware === 'arc_b' && quantization === 'fp8' && thinking !== 'thinking') {
+      return '# Only Qwen3-Next-80B-A3B-Thinking-FP8 has been validated on BMG for FP8.';
+    }
+
     const quantSuffix = quantization === 'fp8' ? '-FP8' : '';
     const thinkingSuffix = thinking === 'thinking' ? '-Thinking' : '-Instruct';
     const modelName = `Qwen/Qwen3-Next-${modelSizeConfig.baseName}${thinkingSuffix}${quantSuffix}`;
@@ -213,17 +224,30 @@ export const Qwen3NextDeployment = () => {
       cmd += ` \\\n  --device cpu \\\n  --disable-overlap-schedule`;
     }
 
-    if (hwConfig.tp > 1) {
-      cmd += ` \\\n  --tp ${hwConfig.tp}`;
+    if (hardware === 'arc_b') {
+      cmd += ` \\\n  --device xpu \\\n  --attention-backend intel_xpu \\\n  --linear-attn-backend intel_xpu`;
+    }
+
+    const tpSize = hardware === 'arc_b' && quantization === 'fp8' ? hwConfig.fp8Tp : hwConfig.tp;
+    if (tpSize > 1) {
+      cmd += ` \\\n  --tp ${tpSize}`;
     }
 
     let ep = hwConfig.ep;
-    if (quantization === 'fp8' && hwConfig.tp === 8) {
+    if (quantization === 'fp8' && tpSize === 8) {
       ep = 2;
     }
 
     if (ep > 0) {
       cmd += ` \\\n  --ep ${ep}`;
+    }
+
+    if (hardware === 'arc_b') {
+      if (quantization === 'fp8') {
+        cmd += ` \\\n  --mem-fraction-static 0.9 \\\n  --max-running-requests 8`;
+      } else {
+        cmd += ` \\\n  --mem-fraction-static 0.92 \\\n  --max-running-requests 4`;
+      }
     }
 
     for (const [key, option] of Object.entries(options)) {
@@ -303,6 +327,9 @@ export const Qwen3NextDeployment = () => {
 
   const handleRadioChange = (optionName, value) => {
     setValues((prev) => {
+      if (optionName === 'quantization' && prev.hardware === 'arc_b' && value === 'fp8') {
+        return { ...prev, quantization: 'fp8', thinking: 'thinking' };
+      }
       if (optionName !== 'hardware') {
         return { ...prev, [optionName]: value };
       }

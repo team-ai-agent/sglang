@@ -1,10 +1,21 @@
 export const config = (() => {
   const modelOf = () => "Qwen/Qwen-Image-Edit-2511";
   const plan = (s) => ({
-    flags: ["--model-path " + modelOf(s), ...(s.hw === "xeon" ? [] : ["--ulysses-degree=1", "--ring-degree=1"])],
+    flags: [
+      "--model-path " + modelOf(s),
+      ...(s.hw === "xeon"
+        ? []
+        : s.hw === "arc_b"
+          ? ["--ulysses-degree=1", "--ring-degree=1", "--dit-layerwise-offload true"]
+          : ["--ulysses-degree=1", "--ring-degree=1"]),
+    ],
     gpus: 1,
     topology: { tp_size: 1, ulysses_degree: 1, ring_degree: 1 },
-    env: s.hw === "xeon" ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu"] : [],
+    env: s.hw === "arc_b"
+      ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=xpu"]
+      : s.hw === "xeon"
+        ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu"]
+        : [],
   });
   const defaults = {
     hw: "b200",
@@ -17,8 +28,11 @@ export const config = (() => {
   };
   const config = {
     modelName: "Qwen-Image-Edit",
-    supportedHardware: ["b200", "b300", "h200", "h100", "mi300x", "mi325x", "mi355x", "xeon"],
-    hardware: [{ id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" }],
+    supportedHardware: ["b200", "b300", "h200", "h100", "mi300x", "mi325x", "mi355x", "xeon", "arc_b"],
+    hardware: [
+      { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
+      { id: "arc_b", label: "BMG", vram: "24 GB", vendor: "intel" },
+    ],
     groupHardware: false,
     matchDims: [],
     overlayDims: [],
@@ -27,9 +41,9 @@ export const config = (() => {
       resource: {
         limits: {
           nodes: { min: 1, max: 1 },
-          gpus_per_node: { min: 1, max: 1, disabledWhen: (s) => s.hw === "xeon", disabledValue: 1 },
+          gpus_per_node: { min: 1, max: 1, disabledWhen: (s) => s.hw === "xeon" || s.hw === "arc_b", disabledValue: 1 },
         },
-        verifiedRecipes: ["b200", "b300", "h200", "h100", "mi300x", "mi325x", "mi355x", "xeon"].map((hw) => {
+        verifiedRecipes: ["b200", "b300", "h200", "h100", "mi300x", "mi325x", "mi355x", "xeon", "arc_b"].map((hw) => {
           const s = { ...defaults, hw };
           const p = plan(s);
           return {

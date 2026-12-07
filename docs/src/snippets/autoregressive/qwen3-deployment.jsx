@@ -195,13 +195,15 @@ export const Qwen3Deployment = () => {
       };
     }
 
-    // If model doesn't have thinking variants, disable non-base category options
+    // If model doesn't have thinking variants, disable non-base category options.
+    // On BMG, 30B BF16 also supports the validated Thinking-2507 variant.
+    const allowArcBThinking = values.hardware === 'arc_b' && values.modelsize === '30b' && values.quantization === 'bf16';
     if (values.hardware === 'arc_b' || (currentModelConfig && !currentModelConfig.hasThinkingVariants)) {
       options.category = {
         ...baseOptions.category,
         items: baseOptions.category.items.map(item => ({
           ...item,
-          disabled: item.id !== 'base'
+          disabled: item.id !== 'base' && !(allowArcBThinking && item.id === 'thinking')
         }))
       };
     }
