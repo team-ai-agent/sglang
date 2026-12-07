@@ -57,7 +57,7 @@ export const Ernie45Deployment = () => {
     if (isXeon) {
       cmd += ` \\\n  --device cpu \\\n  --disable-overlap-schedule`;
     } else if (isArcB) {
-      cmd += ` \\\n  --device xpu \\\n  --attention-backend intel_xpu \\\n  --page-size 64`;
+      cmd += ` \\\n  --device xpu \\\n  --attention-backend intel_xpu`;
     }
 
     const tpValue = isXeon ? 6 : isArcB ? 4 : (modelsize === '300b' ? 8 : 1);
