@@ -26,7 +26,7 @@ return Qwen3Deployment();`,
 );
 const snapshot = new URL('qwen3-existing-commands.snapshot.json', import.meta.url);
 
-test('existing commands remain identical for non-XPU and original BMG BF16 selections', () => {
+test('commands match the current base for non-XPU and original BMG BF16 selections', () => {
   const { baseOptions, values } = render({});
   const names = Object.keys(baseOptions).filter((name) => name !== 'hardware');
   const result = {};
@@ -46,7 +46,7 @@ test('existing commands remain identical for non-XPU and original BMG BF16 selec
       for (const item of option.items.filter((item) =>
         !item.disabled &&
         !(hardware.id === 'arc_b' && name === 'quantization' && item.id !== 'bf16') &&
-        !(hardware.id === 'arc_b' && name === 'modelsize' && item.id === '14b'))) {
+        !(hardware.id === 'arc_b' && name === 'modelsize' && !['30b', '32b'].includes(item.id)))) {
         visit(index + 1, { ...selection, [name]: item.id });
       }
     };
@@ -78,11 +78,22 @@ test('BMG 14B BF16 preserves its bounded TP4 recipe and rejects unsupported sele
     '--mem-fraction-static 0.8', '--max-running-requests 4',
   ]) assert.ok(command.includes(flag), flag);
   for (const [name, value] of [
-    ['quantization', 'fp8'], ['category', 'thinking'],
+    ['category', 'thinking'],
     ['reasoningParser', 'enabled'], ['toolcall', 'enabled'],
   ]) {
     assert.deepEqual(render(state).update(name, value), state);
     assert.match(render({ ...state, [name]: value }).generateCommand(), /Select the validated BMG 14B BF16/);
+  }
+});
+
+test('current-base single-GPU BMG recipes remain selectable alongside bounded TP4', () => {
+  for (const modelsize of ['14b', '4b', '1.7b', '0.6b']) {
+    const state = render({ hardware: 'arc_b', modelsize, quantization: 'bf16' }).update('quantization', 'fp8');
+    assert.equal(state.quantization, 'fp8');
+    const command = render(state).generateCommand();
+    assert.ok(command.includes('-FP8'));
+    assert.ok(!command.includes('--tp 4'));
+    assert.ok(command.includes('--attention-backend intel_xpu'));
   }
 });
 
