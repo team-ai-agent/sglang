@@ -4,7 +4,7 @@ export const config = {
   hardware: [
     { id: "rtx5090", label: "RTX 5090", vram: "32GB", vendor: "consumer" },
     { id: "dgx-spark", label: "DGX Spark", vram: "128GB unified", vendor: "blackwell" },
-    { id: "arc_b", label: "BMG", vram: "24GB", vendor: "intel" },
+    { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
   ],
   runModes: (s) => (s.hw === "arc_b" ? ["python"] : ["python", "docker"]),
   groupHardware: false,
