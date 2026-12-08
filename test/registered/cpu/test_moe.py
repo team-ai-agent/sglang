@@ -612,6 +612,62 @@ class TestFusedExperts:
         torch.testing.assert_close(outs[0], outs[1], rtol=0, atol=0)
 
 
+    @pytest.mark.parametrize("M", [1, 4, 32])
+    @pytest.mark.parametrize("is_per_channel", [True, False])
+    @pytest.mark.parametrize("activation", ["silu", "gelu"])
+    def test_fp8_no_block_moe(self, M, is_per_channel, activation):
+        torch.manual_seed(0)
+        E, topk, N, K = 8, 2, 128, 256
+        a = torch.randn(M, K, dtype=torch.bfloat16) * 0.2
+        w1 = torch.randn(E, 2 * N, K).to(torch.float8_e4m3fn)
+        w2 = torch.randn(E, K, N).to(torch.float8_e4m3fn)
+        if is_per_channel:
+            w1s = (torch.rand(E, 2 * N, dtype=torch.float32) + 0.1) * 0.01
+            w2s = (torch.rand(E, K, dtype=torch.float32) + 0.1) * 0.01
+            dq_w1 = (w1.float() * w1s.unsqueeze(-1)).bfloat16()
+            dq_w2 = (w2.float() * w2s.unsqueeze(-1)).bfloat16()
+        else:
+            w1s = (torch.rand(E, dtype=torch.float32) + 0.1) * 0.01
+            w2s = (torch.rand(E, dtype=torch.float32) + 0.1) * 0.01
+            dq_w1 = (w1.float() * w1s.view(E, 1, 1)).bfloat16()
+            dq_w2 = (w2.float() * w2s.view(E, 1, 1)).bfloat16()
+
+        score = torch.randn(M, E, dtype=torch.bfloat16)
+        topk_weight, topk_ids = torch.topk(
+            torch.softmax(score.float(), dim=-1), topk, dim=-1
+        )
+        topk_ids = topk_ids.to(torch.int32)
+
+        ref_out = run_fused_experts(
+            a,
+            torch.ops.sgl_kernel.convert_weight_packed(dq_w1),
+            torch.ops.sgl_kernel.convert_weight_packed(dq_w2),
+            topk_weight,
+            topk_ids,
+            quant=CPUQuantMethod.UNQUANT,
+            is_vnni=True,
+            activation=activation,
+            inplace=False,
+        )
+        out = run_fused_experts(
+            a,
+            torch.ops.sgl_kernel.convert_weight_packed(w1),
+            torch.ops.sgl_kernel.convert_weight_packed(w2),
+            topk_weight,
+            topk_ids,
+            quant=CPUQuantMethod.FP8_W8A16,
+            w1_scale=w1s,
+            w2_scale=w2s,
+            block_size=None,
+            is_vnni=True,
+            activation=activation,
+            inplace=False,
+        )
+
+        atol = rtol = precision[torch.bfloat16]
+        torch.testing.assert_close(ref_out, out, atol=atol, rtol=rtol)
+
+
 if __name__ == "__main__":
     import sys
 

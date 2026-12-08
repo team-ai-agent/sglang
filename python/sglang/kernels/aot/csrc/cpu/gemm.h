@@ -252,6 +252,38 @@ void fused_experts_fp8_kernel_impl(
     CPUActMethod act_func,
     bool with_bias);
 
+template <typename scalar_t>
+void fused_experts_fp8_no_block_kernel_impl(
+    scalar_t* __restrict__ output,
+    scalar_t* __restrict__ ic0,
+    scalar_t* __restrict__ ic1,
+    scalar_t* __restrict__ ic2,
+    scalar_t* __restrict__ A_tmp,
+    scalar_t* __restrict__ B_tmp,
+    float* __restrict__ C_tmp,
+    const scalar_t* __restrict__ input,
+    const at::Float8_e4m3fn* __restrict__ packed_w1,
+    const at::Float8_e4m3fn* __restrict__ packed_w2,
+    const float* __restrict__ w1_bias,
+    const float* __restrict__ w2_bias,
+    const float* __restrict__ w1s,
+    const float* __restrict__ w2s,
+    bool is_per_channel,
+    const float* __restrict__ topk_weights,
+    const int32_t* __restrict__ sorted_ids,
+    const int32_t* __restrict__ expert_ids,
+    const int32_t* __restrict__ offsets,
+    int64_t M,
+    int64_t N,
+    int64_t K,
+    int64_t E,
+    int64_t topk,
+    int64_t num_tokens_post_pad,
+    float alpha,
+    float limit,
+    CPUActMethod act_func,
+    bool with_bias);
+
 // moe implementation for mxfp4
 template <typename scalar_t>
 void fused_experts_fp4_kernel_impl(
@@ -416,6 +448,26 @@ void tinygemm_kernel(
     float* __restrict__ Ctmp,
     const float* __restrict__ Bbias,
     float scale,
+    int64_t M,
+    int64_t N,
+    int64_t K,
+    int64_t lda,
+    int64_t ldb,
+    int64_t ldc,
+    bool brg,
+    bool do_unpack = true);
+
+// per-channel or per-tensor quantization
+template <typename scalar_t>
+void tinygemm_kernel(
+    const scalar_t* __restrict__ A,
+    const at::Float8_e4m3fn* __restrict__ B,
+    scalar_t* __restrict__ C,
+    scalar_t* __restrict__ Btmp,
+    float* __restrict__ Ctmp,
+    const float* __restrict__ Bbias,
+    const float* __restrict__ scale,
+    bool is_per_channel,
     int64_t M,
     int64_t N,
     int64_t K,

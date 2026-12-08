@@ -34,8 +34,12 @@ from sglang.srt.layers.quantization.utils import (
     per_tensor_dequantize,
     swap_w13_to_w31,
 )
+from sglang.srt.layers.amx_utils import (
+    CPUQuantMethod,
+    _amx_process_weight_after_loading,
+)
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.utils import is_sail, is_xpu
+from sglang.srt.utils import cpu_has_amx_support, is_cpu, is_sail, is_xpu, use_intel_amx_backend
 from sglang.srt.utils.aiter import use_aiter
 
 if TYPE_CHECKING:
@@ -47,6 +51,8 @@ if TYPE_CHECKING:
 
 __all__ = ["CompressedTensorsW8A8Fp8MoE"]
 
+_is_cpu = is_cpu()
+_is_cpu_amx_available = cpu_has_amx_support()
 _is_xpu = is_xpu()
 _is_sail = is_sail()
 _use_aiter = use_aiter()
@@ -263,6 +269,75 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
             layer.w2_input_scale = None
 
     def process_weights_after_loading(self, layer: torch.nn.Module | FusedMoE) -> None:
+        if _is_cpu:
+            assert _is_cpu_amx_available, (
+                "CPU compressed-tensors FP8 MoE requires AMX support."
+            )
+            if self.weight_quant.strategy == QuantizationStrategy.TENSOR:
+                assert layer.w13_weight_scale is not None
+                shard_size = layer.intermediate_size_per_partition
+                max_w13_scales = layer.w13_weight_scale.max(dim=1).values
+                fp8_max = torch.finfo(layer.w13_weight.dtype).max
+                for expert_id in range(layer.num_local_experts):
+                    start = 0
+                    for shard_id in range(layer.w13_weight_scale.shape[1]):
+                        dq_weight = (
+                            layer.w13_weight[expert_id][
+                                start : start + shard_size, :
+                            ].to(torch.float32)
+                            * layer.w13_weight_scale[expert_id][shard_id]
+                        )
+                        q_weight = (
+                            (dq_weight / max_w13_scales[expert_id])
+                            .clamp(-fp8_max, fp8_max)
+                            .to(layer.w13_weight.dtype)
+                        )
+                        layer.w13_weight[expert_id][
+                            start : start + shard_size, :
+                        ] = q_weight
+                        start += shard_size
+                layer.w13_weight_scale = torch.nn.Parameter(
+                    max_w13_scales.to(torch.float32).contiguous(), requires_grad=False
+                )
+                layer.w2_weight_scale = torch.nn.Parameter(
+                    layer.w2_weight_scale.data.reshape(-1)
+                    .to(torch.float32)
+                    .contiguous(),
+                    requires_grad=False,
+                )
+            elif self.weight_quant.strategy == QuantizationStrategy.CHANNEL:
+                layer.w13_weight_scale = torch.nn.Parameter(
+                    layer.w13_weight_scale.data.squeeze(-1)
+                    .to(torch.float32)
+                    .contiguous(),
+                    requires_grad=False,
+                )
+                layer.w2_weight_scale = torch.nn.Parameter(
+                    layer.w2_weight_scale.data.squeeze(-1)
+                    .to(torch.float32)
+                    .contiguous(),
+                    requires_grad=False,
+                )
+            elif self.weight_quant.strategy == QuantizationStrategy.BLOCK:
+                layer.w13_weight_scale = torch.nn.Parameter(
+                    layer.w13_weight_scale.data.to(torch.float32).contiguous(),
+                    requires_grad=False,
+                )
+                layer.w2_weight_scale = torch.nn.Parameter(
+                    layer.w2_weight_scale.data.to(torch.float32).contiguous(),
+                    requires_grad=False,
+                )
+            else:
+                raise NotImplementedError(
+                    f"CPU compressed-tensors FP8 MoE does not support strategy={self.weight_quant.strategy}."
+                )
+            _amx_process_weight_after_loading(layer, ["w13_weight", "w2_weight"])
+            if not layer.use_intel_amx_backend:
+                raise NotImplementedError(
+                    "CPU compressed-tensors FP8 MoE requires AMX-packable expert weights."
+                )
+            return
+
         if self.use_marlin:
             # No activation scales or gate/up requant in W8A16: repack before any fold.
             block_size = [1, 128]
@@ -387,6 +462,8 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
         self.moe_runner_config = moe_runner_config
+        if _is_cpu:
+            return
         moe_runner_backend = get_moe_runner_backend()
         # The SAIL engines' selection rules (DeepEP-family, opt-in) live with
         # them in the SAIL package; this chain only places the result.
@@ -447,6 +524,36 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
         x = dispatch_output.hidden_states
 
         moe_runner_config = self.moe_runner_config
+
+        if use_intel_amx_backend(layer):
+            from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
+            from sglang.srt.layers.moe.topk import apply_topk_weights_cpu
+
+            topk_weights, topk_ids, _ = dispatch_output.topk_output
+            x, topk_weights = apply_topk_weights_cpu(
+                moe_runner_config.apply_router_weight_on_input, topk_weights, x
+            )
+            output = torch.ops.sgl_kernel.fused_experts_cpu(
+                x,
+                layer.w13_weight,
+                layer.w2_weight,
+                topk_weights,
+                topk_ids,
+                False,
+                CPUQuantMethod.FP8_W8A16,
+                layer.w13_weight_scale,
+                layer.w2_weight_scale,
+                None,
+                None,
+                self.weight_block_size if self.block_quant else None,
+                getattr(layer, "w13_weight_bias", None),
+                getattr(layer, "w2_weight_bias", None),
+                moe_runner_config.gemm1_alpha,
+                moe_runner_config.gemm1_clamp_limit,
+                True,
+                moe_runner_config.activation,
+            )
+            return StandardCombineInput(hidden_states=output)
 
         if (
             _is_xpu
