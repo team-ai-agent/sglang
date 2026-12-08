@@ -351,7 +351,6 @@ const config = {
         if (nodes !== 1) errors.push("This picker covers single-node deployment only.");
         if (![1, 2, 4].includes(perNode)) errors.push("Select one, two, or four GPUs per node.");
         if (s.hw === "dgx-spark" && perNode !== 1) errors.push("DGX Spark has one GPU per node. This picker covers one Spark only.");
-        if (s.hw === "xeon" && (perNode !== 1 || tp !== 1 || ulysses !== 1 || ring !== 1)) errors.push("Intel Xeon CPU deployment runs a single process without multi-GPU parallelism.");
         if (![tp, ulysses, ring].every((n) => [1, 2, 4].includes(n))) errors.push("TP, Ulysses and Ring must each be 1, 2, or 4.");
         if (nodes * perNode !== tp * ulysses * ring) errors.push(`World size ${nodes * perNode} must equal TP × Ulysses × Ring (${tp * ulysses * ring}).`);
         if (32 % (tp * ulysses) !== 0) errors.push("32 attention heads must be divisible by TP × Ulysses.");

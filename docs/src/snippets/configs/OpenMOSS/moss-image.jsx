@@ -65,12 +65,6 @@ export const config = {
         const cfg = t.cfg_degree || 1;
         if (![t.tp_size, t.ulysses_degree, t.ring_degree].every((n) => Number.isInteger(n) && n > 0)) errors.push("Parallel degrees must be positive integers.");
         if (t.tp_size !== 1) errors.push("Tensor parallelism is not implemented for this model.");
-        if (s.hw === "xeon") {
-          if (Number(s.nodes) !== 1 || Number(s.gpus_per_node) !== 1 || cfg !== 1 || t.ulysses_degree !== 1 || t.ring_degree !== 1) {
-            errors.push("Intel Xeon CPU deployment runs a single process without multi-GPU parallelism.");
-          }
-          return errors;
-        }
         if (Number(s.nodes) !== 1 || Number(s.gpus_per_node) !== cfg * t.tp_size * t.ulysses_degree * t.ring_degree) errors.push("GPU count must match CFG times TP times Ulysses times Ring on one node.");
         if (24 % t.ulysses_degree) errors.push("Ulysses degree must divide the 24 attention heads.");
         if (t.ring_degree > 1 && s.attention === "sdpa") errors.push("Ring requires an LSE-capable backend, not Torch SDPA.");

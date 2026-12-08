@@ -45,12 +45,6 @@ export const config = {
         if (![topology.tp_size, topology.ulysses_degree, topology.ring_degree].every((n) => Number.isInteger(n) && n > 0)) {
           errors.push("Parallel degrees must be positive integers.");
         }
-        if (s.hw === "xeon") {
-          if (Number(s.nodes) !== 1 || Number(s.gpus_per_node) !== 1 || topology.tp_size !== 1 || topology.ulysses_degree !== 1 || topology.ring_degree !== 1) {
-            errors.push("Intel Xeon CPU deployment runs a single process without multi-GPU parallelism.");
-          }
-          return errors;
-        }
         if (Number(s.nodes) !== 1 || topology.tp_size !== Number(s.gpus_per_node)) {
           errors.push("Use a single node with TP equal to the number of GPUs.");
         }

@@ -4,11 +4,7 @@ export const config = (() => {
       default: "meituan-longcat/LongCat-Image",
     })[s.checkpoint || "default"];
   const plan = (s) => {
-    const flags = [
-      "--model-path " + modelOf(s),
-      ...(s.hw === "xeon" ? [] : ["--performance-mode auto"]),
-      "--port {{PORT}}",
-    ];
+    const flags = ["--model-path " + modelOf(s), ...["--performance-mode auto", "--port {{PORT}}"]];
     let gpus = 1;
     let t = { tp_size: 1, ulysses_degree: 1, ring_degree: 1 };
     const env = s.hw === "xeon" ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu"] : [];
