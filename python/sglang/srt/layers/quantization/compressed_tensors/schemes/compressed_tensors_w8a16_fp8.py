@@ -51,18 +51,24 @@ class CompressedTensorsW8A16Fp8(CompressedTensorsLinearScheme):
             assert _is_cpu_amx_available, (
                 "CPU compressed-tensors W8A16 FP8 requires AMX support."
             )
-            if self.strategy != QuantizationStrategy.TENSOR:
-                raise NotImplementedError(
-                    "CPU compressed-tensors W8A16 FP8 currently supports only per-tensor weight scales."
+            if self.strategy == QuantizationStrategy.TENSOR:
+                # The CPU per-tensor GEMM takes a single scale, so fused shards are requantized to the max scale.
+                max_w_scale, weight = requantize_with_max_scale(
+                    layer.weight.data, layer.weight_scale.data, layer.logical_widths
                 )
-            # The CPU GEMM takes a single scale, so fused shards are requantized to the max scale.
-            max_w_scale, weight = requantize_with_max_scale(
-                layer.weight.data, layer.weight_scale.data, layer.logical_widths
-            )
-            layer.weight = torch.nn.Parameter(weight, requires_grad=False)
-            layer.weight_scale = torch.nn.Parameter(
-                max_w_scale.reshape(()), requires_grad=False
-            )
+                layer.weight = torch.nn.Parameter(weight, requires_grad=False)
+                layer.weight_scale = torch.nn.Parameter(
+                    max_w_scale.reshape(()), requires_grad=False
+                )
+            elif self.strategy == QuantizationStrategy.CHANNEL:
+                layer.weight_scale = torch.nn.Parameter(
+                    layer.weight_scale.data.reshape(-1).to(torch.float32).contiguous(),
+                    requires_grad=False,
+                )
+            else:
+                raise NotImplementedError(
+                    f"CPU compressed-tensors W8A16 FP8 does not support strategy={self.strategy}."
+                )
             # Packs the weight into the AMX layout and converts the bias to fp32.
             _amx_process_weight_after_loading(layer, ["weight"])
             if not layer.use_intel_amx_backend:
@@ -158,6 +164,15 @@ class CompressedTensorsW8A16Fp8(CompressedTensorsLinearScheme):
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if _is_cpu:
+            if self.strategy == QuantizationStrategy.CHANNEL:
+                return torch.ops.sgl_kernel.fp8_per_channel_scaled_mm_cpu(
+                    x,
+                    layer.weight,
+                    layer.weight_scale,
+                    bias,
+                    x.dtype,
+                    True,  # is_vnni: weight was packed at load time
+                )
             return torch.ops.sgl_kernel.fp8_per_tensor_scaled_mm_cpu(
                 x,
                 layer.weight,

@@ -48,6 +48,49 @@ inline void copy_mul_stub(scalar_t* __restrict__ out, const float* __restrict__ 
   }
 }
 
+template <typename scalar_t>
+inline void copy_mul_add_stub(
+    scalar_t* __restrict__ out,
+    const float* __restrict__ input,
+    const float* __restrict__ bias,
+    int64_t size,
+    const float* __restrict__ scale) {
+  using bVec = at::vec::Vectorized<scalar_t>;
+  constexpr int kVecSize = bVec::size();
+
+  int64_t d;
+#pragma GCC unroll 4
+  for (d = 0; d <= size - kVecSize; d += kVecSize) {
+    auto [data0, data1] = load_float_vec2(input + d);
+    auto [scale0, scale1] = load_float_vec2(scale + d);
+    auto [bias0, bias1] = load_float_vec2(bias + d);
+    bVec out_vec = convert_from_float_ext<scalar_t>(data0 * scale0 + bias0, data1 * scale1 + bias1);
+    out_vec.store(out + d);
+  }
+  for (; d < size; ++d) {
+    out[d] = static_cast<scalar_t>(input[d] * scale[d] + bias[d]);
+  }
+}
+
+template <typename scalar_t>
+inline void copy_mul_stub(
+    scalar_t* __restrict__ out, const float* __restrict__ input, int size, const float* __restrict__ scale) {
+  using bVec = at::vec::Vectorized<scalar_t>;
+  constexpr int kVecSize = bVec::size();
+
+  int d;
+#pragma GCC unroll 4
+  for (d = 0; d <= size - kVecSize; d += kVecSize) {
+    auto [data0, data1] = load_float_vec2(input + d);
+    auto [scale0, scale1] = load_float_vec2(scale + d);
+    bVec out_vec = convert_from_float_ext<scalar_t>(data0 * scale0, data1 * scale1);
+    out_vec.store(out + d);
+  }
+  for (; d < size; ++d) {
+    out[d] = static_cast<scalar_t>(input[d] * scale[d]);
+  }
+}
+
 inline void unpack_B(
     at::BFloat16* __restrict__ Btmp,
     const at::Float8_e4m3fn* __restrict__ packed_B,
@@ -157,14 +200,14 @@ struct tinygemm_kernel_nn {
   }
 };
 
-template <typename scalar_t, typename packed_t, bool has_bias, int BLOCK_M, int BLOCK_N>
+template <typename scalar_t, typename packed_t, bool has_bias, bool is_per_channel, int BLOCK_M, int BLOCK_N>
 struct tinygemm_kernel_nn2 {
   static inline void apply(
       const scalar_t* __restrict__ A,
       const packed_t* __restrict__ B,
       scalar_t* __restrict__ C,
       const float* __restrict__ bias,
-      float scale,
+      const float* __restrict__ scale,
       int64_t K,
       int64_t lda,
       int64_t ldb,
@@ -277,14 +320,14 @@ struct tinygemm_kernel_nn<at::BFloat16, at::Float8_e4m3fn, float, has_bias, BLOC
   }
 };
 
-template <bool has_bias, int BLOCK_M, int BLOCK_N>
-struct tinygemm_kernel_nn2<at::BFloat16, at::Float8_e4m3fn, has_bias, BLOCK_M, BLOCK_N> {
+template <bool has_bias, bool is_per_channel, int BLOCK_M, int BLOCK_N>
+struct tinygemm_kernel_nn2<at::BFloat16, at::Float8_e4m3fn, has_bias, is_per_channel, BLOCK_M, BLOCK_N> {
   static inline void apply(
       const at::BFloat16* __restrict__ A,
       const at::Float8_e4m3fn* __restrict__ B,
       at::BFloat16* __restrict__ C,
       const float* __restrict__ bias,
-      const float scale,
+      const float* __restrict__ scale,
       int64_t K,
       int64_t lda,
       int64_t ldb,
@@ -301,8 +344,6 @@ struct tinygemm_kernel_nn2<at::BFloat16, at::Float8_e4m3fn, has_bias, BLOCK_M, B
     __m512bh vb[COLS];
     __m512 vc[ROWS * COLS];
     __m512 vsum[ROWS * COLS];
-
-    const __m512 vscale = _mm512_set1_ps(scale);
 
     auto loadc = [&](auto i) {
       constexpr int col = i % COLS;
@@ -353,7 +394,13 @@ struct tinygemm_kernel_nn2<at::BFloat16, at::Float8_e4m3fn, has_bias, BLOCK_M, B
         Unroll<ROWS * COLS>{}(compute, k);
       }
       // 3. apply scale
-      Unroll<ROWS * COLS>{}([&](auto i) { vc[i] = _mm512_fmadd_ps(vsum[i], vscale, vc[i]); });
+      Unroll<COLS>{}([&](auto col) {
+        const __m512 vscale =
+            is_per_channel ? _mm512_loadu_ps(scale + col * 16) : _mm512_set1_ps(scale[0]);
+        Unroll<ROWS>{}([&](auto row) {
+          vc[row * COLS + col] = _mm512_fmadd_ps(vsum[row * COLS + col], vscale, vc[row * COLS + col]);
+        });
+      });
     }
 
     auto storec = [&](auto i) {
@@ -384,16 +431,16 @@ struct tinygemm_kernel_nn2<at::BFloat16, at::Float8_e4m3fn, has_bias, BLOCK_M, B
       ldc,                                                                            \
       block_size_K);
 
-#define LAUNCH_TINYGEMM_KERNEL_NN2(MB_SIZE, NB_SIZE)                          \
-  tinygemm_kernel_nn2<scalar_t, packed_t, has_bias, MB_SIZE, NB_SIZE>::apply( \
-      A + mb_start * lda,                                                     \
-      B + nb_start * 2,                                                       \
-      C + mb_start * ldc + nb_start,                                          \
-      has_bias ? bias + nb_start : nullptr,                                   \
-      scale,                                                                  \
-      K,                                                                      \
-      lda,                                                                    \
-      ldb,                                                                    \
+#define LAUNCH_TINYGEMM_KERNEL_NN2(MB_SIZE, NB_SIZE)                                          \
+  tinygemm_kernel_nn2<scalar_t, packed_t, has_bias, is_per_channel, MB_SIZE, NB_SIZE>::apply( \
+      A + mb_start * lda,                                                                     \
+      B + nb_start * 2,                                                                       \
+      C + mb_start * ldc + nb_start,                                                          \
+      has_bias ? bias + nb_start : nullptr,                                                   \
+      is_per_channel ? scale + nb_start : scale,                                              \
+      K,                                                                                      \
+      lda,                                                                                    \
+      ldb,                                                                                    \
       ldc);
 
 template <typename scalar_t, typename packed_t, typename param_t, bool has_bias>
@@ -417,7 +464,7 @@ struct brgemm {
   }
 };
 
-template <typename scalar_t, typename packed_t, bool has_bias>
+template <typename scalar_t, typename packed_t, bool has_bias, bool is_per_channel>
 struct brgemm2 {
   static inline void apply(
       const scalar_t* __restrict__ A,
@@ -426,7 +473,7 @@ struct brgemm2 {
       scalar_t* __restrict__ Btmp,
       float* __restrict__ Ctmp,
       const float* __restrict__ bias,
-      const float scale,
+      const float* __restrict__ scale,
       int M,
       int N,
       int K,
@@ -482,8 +529,8 @@ struct brgemm<at::BFloat16, at::Float8_e4m3fn, float, has_bias> {
   }
 };
 
-template <bool has_bias>
-struct brgemm2<at::BFloat16, at::Float8_e4m3fn, has_bias> {
+template <bool has_bias, bool is_per_channel>
+struct brgemm2<at::BFloat16, at::Float8_e4m3fn, has_bias, is_per_channel> {
   static inline void apply(
       const at::BFloat16* __restrict__ A,
       const at::Float8_e4m3fn* __restrict__ B,
@@ -491,7 +538,7 @@ struct brgemm2<at::BFloat16, at::Float8_e4m3fn, has_bias> {
       at::BFloat16* __restrict__ Btmp,
       float* __restrict__ Ctmp,
       const float* __restrict__ bias,
-      const float scale,
+      const float* __restrict__ scale,
       int M,
       int N,
       int K,
@@ -515,10 +562,18 @@ struct brgemm2<at::BFloat16, at::Float8_e4m3fn, has_bias> {
 
     // copy from Ctmp to C and mul scale
     for (int m = 0; m < M; ++m) {
-      if constexpr (has_bias) {
-        copy_mul_add_stub(C + m * ldc, Ctmp + m * BLOCK_N, bias, N, scale);
+      if constexpr (is_per_channel) {
+        if constexpr (has_bias) {
+          copy_mul_add_stub(C + m * ldc, Ctmp + m * BLOCK_N, bias, N, scale);
+        } else {
+          copy_mul_stub(C + m * ldc, Ctmp + m * BLOCK_N, N, scale);
+        }
       } else {
-        copy_mul_stub(C + m * ldc, Ctmp + m * BLOCK_N, N, scale);
+        if constexpr (has_bias) {
+          copy_mul_add_stub(C + m * ldc, Ctmp + m * BLOCK_N, bias, N, scale[0]);
+        } else {
+          copy_mul_stub(C + m * ldc, Ctmp + m * BLOCK_N, N, scale[0]);
+        }
       }
     }
   }
@@ -580,14 +635,14 @@ void tinygemm_kernel(
   }
 }
 
-template <typename scalar_t, typename packed_t, bool has_bias>
+template <typename scalar_t, typename packed_t, bool has_bias, bool is_per_channel>
 void tinygemm_kernel2(
     const scalar_t* __restrict__ A,
     const packed_t* __restrict__ B,
     scalar_t* __restrict__ C,
     scalar_t* __restrict__ Btmp,
     float* __restrict__ Ctmp,
-    const float scale,
+    const float* __restrict__ scale,
     const float* __restrict__ bias,
     int64_t M,
     int64_t N,
@@ -598,7 +653,8 @@ void tinygemm_kernel2(
     bool brg,
     bool do_unpack = true) {
   if (brg) {
-    brgemm2<scalar_t, packed_t, has_bias>::apply(A, B, C, Btmp, Ctmp, bias, scale, M, N, K, lda, ldb, ldc, do_unpack);
+    brgemm2<scalar_t, packed_t, has_bias, is_per_channel>::apply(
+        A, B, C, Btmp, Ctmp, bias, scale, M, N, K, lda, ldb, ldc, do_unpack);
     return;
   }
 
@@ -750,12 +806,12 @@ void fp8_scaled_mm_kernel_impl(
   });
 }
 
-template <typename scalar_t, typename packed_t>
+template <typename scalar_t, typename packed_t, bool is_per_channel = false>
 void fp8_per_tensor_scaled_mm_kernel_impl(
     scalar_t* __restrict__ out,
     const scalar_t* __restrict__ mat1,
     const packed_t* __restrict__ mat2,
-    const float scale2,
+    const float* __restrict__ scale2,
     const float* __restrict__ bias,
     scalar_t* __restrict__ buffer,
     int64_t M,
@@ -788,13 +844,13 @@ void fp8_per_tensor_scaled_mm_kernel_impl(
         // only do unpacking for the first row
         bool do_unpack = (mb == mb0);
 
-        tinygemm_kernel2<scalar_t, packed_t, has_bias>(
+        tinygemm_kernel2<scalar_t, packed_t, has_bias, is_per_channel>(
             /*   A         */ mat1 + mb_start * mat1_strideM,
             /*   B         */ mat2 + nb_start * packed_K,
             /*   C         */ out + mb_start * out_strideM + nb_start,
             /*   Btmp      */ Btmp + nb_offset * BLOCK_N * K,
             /*   Ctmp      */ Ctmp,
-            /*   scale     */ scale2,
+            /*   scale     */ is_per_channel ? scale2 + nb_start : scale2,
             /*   bias      */ has_bias ? bias + nb_start : nullptr,
             /*   M         */ mb_size,
             /*   N         */ nb_size,
@@ -861,8 +917,35 @@ void tinygemm_kernel(
     bool brg,
     bool do_unpack) {
   AT_DISPATCH_BOOL(bias != nullptr, has_bias, [&] {
-    tinygemm_kernel2<scalar_t, at::Float8_e4m3fn, has_bias>(
-        A, B, C, Btmp, Ctmp, scale2, bias, M, N, K, lda, ldb, ldc, brg, do_unpack);
+    tinygemm_kernel2<scalar_t, at::Float8_e4m3fn, has_bias, false>(
+        A, B, C, Btmp, Ctmp, &scale2, bias, M, N, K, lda, ldb, ldc, brg, do_unpack);
+  });
+}
+
+// tinygemm interface: per-channel or per-tensor quantization
+template <typename scalar_t>
+void tinygemm_kernel(
+    const scalar_t* __restrict__ A,
+    const at::Float8_e4m3fn* __restrict__ B,
+    scalar_t* __restrict__ C,
+    scalar_t* __restrict__ Btmp,
+    float* __restrict__ Ctmp,
+    const float* __restrict__ bias,
+    const float* __restrict__ scale2,
+    bool is_per_channel,
+    int64_t M,
+    int64_t N,
+    int64_t K,
+    int64_t lda,
+    int64_t ldb,
+    int64_t ldc,
+    bool brg,
+    bool do_unpack) {
+  AT_DISPATCH_BOOL(bias != nullptr, has_bias, [&] {
+    AT_DISPATCH_BOOL(is_per_channel, per_channel, [&] {
+      tinygemm_kernel2<scalar_t, at::Float8_e4m3fn, has_bias, per_channel>(
+          A, B, C, Btmp, Ctmp, scale2, bias, M, N, K, lda, ldb, ldc, brg, do_unpack);
+    });
   });
 }
 
@@ -908,6 +991,28 @@ INSTANTIATE_TINYGEMM_TEMPLATE(at::Half, at::Float8_e4m3fn, float);
 
 INSTANTIATE_TINYGEMM_TEMPLATE_PER_TENSOR(at::BFloat16);
 INSTANTIATE_TINYGEMM_TEMPLATE_PER_TENSOR(at::Half);
+
+#define INSTANTIATE_TINYGEMM_TEMPLATE_PER_CHANNEL(TYPE) \
+  template void tinygemm_kernel<TYPE>(                  \
+      const TYPE* __restrict__ A,                       \
+      const at::Float8_e4m3fn* __restrict__ B,          \
+      TYPE* __restrict__ C,                             \
+      TYPE* __restrict__ Btmp,                          \
+      float* __restrict__ Ctmp,                         \
+      const float* __restrict__ bias,                   \
+      const float* __restrict__ scale,                  \
+      bool is_per_channel,                              \
+      int64_t M,                                        \
+      int64_t N,                                        \
+      int64_t K,                                        \
+      int64_t lda,                                      \
+      int64_t ldb,                                      \
+      int64_t ldc,                                      \
+      bool brg,                                         \
+      bool do_unpack)
+
+INSTANTIATE_TINYGEMM_TEMPLATE_PER_CHANNEL(at::BFloat16);
+INSTANTIATE_TINYGEMM_TEMPLATE_PER_CHANNEL(at::Half);
 
 at::Tensor fp8_scaled_mm_cpu(
     at::Tensor& mat1,
@@ -987,7 +1092,8 @@ at::Tensor fp8_scaled_mm_cpu(
   return out;
 }
 
-at::Tensor fp8_per_tensor_scaled_mm_cpu(
+template <bool is_per_channel>
+at::Tensor fp8_scaled_mm_no_block_cpu_impl(
     at::Tensor& mat1,
     at::Tensor& mat2,
     at::Tensor& scales2,
@@ -1010,11 +1116,15 @@ at::Tensor fp8_per_tensor_scaled_mm_cpu(
 
   const auto st = mat1.scalar_type();
   // only the bf16 micro-kernels are implemented
-  TORCH_CHECK(st == at::kBFloat16 || st == at::kHalf, "fp8_per_tensor_scaled_mm_cpu: expect A to be bfloat16 or half.");
-  TORCH_CHECK(st == out_dtype, "fp8_per_tensor_scaled_mm_cpu: expect A has same dtype with out_dtype.");
-  TORCH_CHECK(mat2.scalar_type() == at::kFloat8_e4m3fn, "fp8_per_tensor_scaled_mm_cpu: expect mat2 to be fp8_e4m3.");
-  TORCH_CHECK(scales2.scalar_type() == at::kFloat, "fp8_per_tensor_scaled_mm_cpu: expect scales2 to be float32.");
-  TORCH_CHECK(scales2.numel() == 1, "fp8_per_tensor_scaled_mm_cpu: expect scales2 to have one element.");
+  TORCH_CHECK(st == at::kBFloat16 || st == at::kHalf, "fp8_scaled_mm_cpu: expect A to be bfloat16 or half.");
+  TORCH_CHECK(st == out_dtype, "fp8_scaled_mm_cpu: expect A has same dtype with out_dtype.");
+  TORCH_CHECK(mat2.scalar_type() == at::kFloat8_e4m3fn, "fp8_scaled_mm_cpu: expect mat2 to be fp8_e4m3.");
+  TORCH_CHECK(scales2.scalar_type() == at::kFloat, "fp8_scaled_mm_cpu: expect scales2 to be float32.");
+  if constexpr (is_per_channel) {
+    TORCH_CHECK(scales2.numel() == N, "fp8_per_channel_scaled_mm_cpu: expect scales2 to have N elements.");
+  } else {
+    TORCH_CHECK(scales2.numel() == 1, "fp8_per_tensor_scaled_mm_cpu: expect scales2 to have one element.");
+  }
 
   auto out = at::empty({M, N}, mat1.options().dtype(out_dtype));
   constexpr int64_t BLOCK_M = block_size_m();
@@ -1028,13 +1138,13 @@ at::Tensor fp8_per_tensor_scaled_mm_cpu(
     bias_ptr = bias.value().data_ptr<float>();
   }
 
-  const float scale_val = scales2.item<float>();
+  const float* scale_ptr = scales2.data_ptr<float>();
   AT_DISPATCH_REDUCED_FLOATING_TYPES(out_dtype, "fp8_per_tensor_scaled_mm_kernel_impl", [&] {
-    fp8_per_tensor_scaled_mm_kernel_impl<scalar_t, at::Float8_e4m3fn>(
+    fp8_per_tensor_scaled_mm_kernel_impl<scalar_t, at::Float8_e4m3fn, is_per_channel>(
         out.data_ptr<scalar_t>(),
         mat1.data_ptr<scalar_t>(),
         packed_w.data_ptr<at::Float8_e4m3fn>(),
-        scale_val,
+        scale_ptr,
         bias_ptr,
         buffer.data_ptr<scalar_t>(),
         M,
@@ -1046,4 +1156,24 @@ at::Tensor fp8_per_tensor_scaled_mm_cpu(
   });
 
   return out;
+}
+
+at::Tensor fp8_per_tensor_scaled_mm_cpu(
+    at::Tensor& mat1,
+    at::Tensor& mat2,
+    at::Tensor& scales2,
+    const std::optional<at::Tensor>& bias,
+    at::ScalarType out_dtype,
+    bool is_vnni) {
+  return fp8_scaled_mm_no_block_cpu_impl<false>(mat1, mat2, scales2, bias, out_dtype, is_vnni);
+}
+
+at::Tensor fp8_per_channel_scaled_mm_cpu(
+    at::Tensor& mat1,
+    at::Tensor& mat2,
+    at::Tensor& scales2,
+    const std::optional<at::Tensor>& bias,
+    at::ScalarType out_dtype,
+    bool is_vnni) {
+  return fp8_scaled_mm_no_block_cpu_impl<true>(mat1, mat2, scales2, bias, out_dtype, is_vnni);
 }

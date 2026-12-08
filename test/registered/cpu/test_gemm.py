@@ -219,6 +219,39 @@ class TestGemm(CustomTestCase):
         atol = rtol = precision[ref.dtype]
         torch.testing.assert_close(ref, out, atol=atol, rtol=rtol)
 
+    @parametrize(
+        M=[1, 2, 4, 32, 65],
+        N=[64, 128],
+        K=[512, 576],
+        has_bias=[False, True],
+        prepack=[False, True],
+    )
+    def test_fp8_per_channel_gemm(self, M, N, K, has_bias, prepack):
+        data = torch.randn(M, K, dtype=torch.bfloat16) / 10
+        weight = torch.randn(N, K).to(torch.float8_e4m3fn)
+        scales = (torch.rand(N, dtype=torch.float32) + 0.1) * 0.01
+        bias = torch.randn(N, dtype=torch.float32) if has_bias else None
+
+        ref = torch.matmul(data.float(), weight.float().T) * scales.unsqueeze(0)
+        if bias is not None:
+            ref = ref + bias
+        ref = ref.bfloat16()
+
+        kernel_weight = (
+            torch.ops.sgl_kernel.convert_weight_packed(weight) if prepack else weight
+        )
+        out = torch.ops.sgl_kernel.fp8_per_channel_scaled_mm_cpu(
+            data,
+            kernel_weight,
+            scales,
+            bias,
+            data.dtype,
+            prepack,
+        )
+
+        atol = rtol = precision[ref.dtype]
+        torch.testing.assert_close(ref, out, atol=atol, rtol=rtol)
+
     @parametrize(rows=[0, 1, 7], columns=[32, 96, 4096], strided=[False, True])
     def test_per_token_quant_fp8(self, rows, columns, strided):
         generator = torch.Generator().manual_seed(1234)
