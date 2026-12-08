@@ -37,8 +37,7 @@ export const Llama31Deployment = () => {
       title: 'Quantization',
       items: [
         { id: 'bf16', label: 'BF16', default: true },
-        { id: 'fp8', label: 'FP8', default: false },
-        { id: 'w8a8', label: 'W8A8', subtitle: 'INT8', default: false }
+        { id: 'fp8', label: 'FP8', default: false }
       ]
     },
     toolcall: {
@@ -58,6 +57,22 @@ export const Llama31Deployment = () => {
         { id: 'latency', label: 'Latency Optimized', default: false }
       ]
     }
+  };
+
+  const normalizeSelection = (selection) => {
+    const next = { ...selection };
+    if (!options.quantization.items.some(item => item.id === next.quantization)) {
+      next.quantization = 'bf16';
+    }
+    if (next.hardware === 'xeon' || next.hardware === 'arc_b') {
+      next.quantization = 'bf16';
+      next.optimization = 'basic';
+    }
+    if (next.hardware === 'arc_b') {
+      next.modelsize = '8b';
+      next.category = 'instruct';
+    }
+    return next;
   };
 
   const getDisplayOptions = (values) => {
@@ -82,11 +97,7 @@ export const Llama31Deployment = () => {
         items: options.quantization.items.map(item => ({
           ...item,
           disabled:
-            (values.hardware === 'xeon' && item.id === 'fp8' &&
-              !(values.modelsize === '8b' && values.category === 'instruct')) ||
-            (values.hardware === 'arc_b' && item.id !== 'bf16') ||
-            (item.id === 'w8a8' &&
-              !(values.hardware === 'xeon' && values.modelsize === '8b' && values.category === 'instruct'))
+            (values.hardware === 'xeon' || values.hardware === 'arc_b') && item.id !== 'bf16'
         }))
       },
       optimization: {
@@ -129,36 +140,12 @@ export const Llama31Deployment = () => {
   }, []);
 
   const handleRadioChange = (optionName, value) => {
-    setValues(prev => {
-      const next = { ...prev, [optionName]: value };
-      if (optionName === 'hardware' && value === 'xeon') {
-        next.quantization = 'bf16';
-        next.optimization = 'basic';
-      }
-      if (optionName === 'hardware' && value !== 'xeon' && next.quantization === 'w8a8') {
-        next.quantization = 'bf16';
-      }
-      if (optionName === 'hardware' && value === 'arc_b') {
-        next.modelsize = '8b';
-        next.category = 'instruct';
-        next.quantization = 'bf16';
-        next.optimization = 'basic';
-      }
-      if (
-        next.hardware === 'xeon' &&
-        (optionName === 'modelsize' || optionName === 'category') &&
-        (next.quantization === 'w8a8' || next.quantization === 'fp8') &&
-        (next.modelsize !== '8b' || next.category !== 'instruct')
-      ) {
-        next.quantization = 'bf16';
-      }
-      return next;
-    });
+    setValues(prev => normalizeSelection({ ...prev, [optionName]: value }));
   };
 
   // Generate command
   const generateCommand = () => {
-    const { hardware, optimization, modelsize, category, toolcall, quantization } = values;
+    const { hardware, optimization, modelsize, category, toolcall, quantization } = normalizeSelection(values);
 
     const isAMD = hardware === 'mi300x' || hardware === 'mi325x' || hardware === 'mi355x';
 
@@ -176,11 +163,7 @@ export const Llama31Deployment = () => {
 
     // Determine model path
     let modelPath;
-    if (isXeon && quantization === 'w8a8' && effectiveModelSize === '8b' && category === 'instruct') {
-      modelPath = 'RedHatAI/Meta-Llama-3.1-8B-Instruct-quantized.w8a8';
-    } else if (isXeon && quantization === 'fp8' && effectiveModelSize === '8b' && category === 'instruct') {
-      modelPath = 'amd/Llama-3.1-8B-Instruct-FP8-KV';
-    } else if (quantization === 'fp8' && category === 'instruct' && !isXeon && hardware !== 'arc_b') {
+    if (quantization === 'fp8' && category === 'instruct' && !isXeon && hardware !== 'arc_b') {
       if (effectiveModelSize === '405b') {
         // Meta official FP8 for 405B
         modelPath = `meta-llama/Llama-3.1-${sizeToken}${categorySuffix}-FP8`;
@@ -220,11 +203,7 @@ export const Llama31Deployment = () => {
         : amdTpConfig[hardware][effectiveModelSize].bf16;
     } else if (isXeon) {
       // Intel Xeon CPU TP configuration
-      if (effectiveModelSize === '8b' && quantization === 'fp8') {
-        tpSize = 1;
-      } else {
-        tpSize = (effectiveModelSize === '8b' && quantization !== 'w8a8') ? 3 : 6;
-      }
+      tpSize = effectiveModelSize === '8b' ? 3 : 6;
     } else if (hardware === 'arc_b') {
       tpSize = 1;
     } else {
