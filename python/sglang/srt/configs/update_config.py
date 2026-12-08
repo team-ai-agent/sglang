@@ -278,6 +278,8 @@ def adjust_config_with_unaligned_cpu_tp(
             model_config.hf_config,
             model_config.hf_text_config,
         ]:
+            # Preserve head_dim before padding num_attention_heads so models reading
+            # hf_config (e.g., Glm4vConfig) do not recompute hidden_size // padded_heads.
             if head_dim is not None and getattr(config, "head_dim", None) is None:
                 update_config(config, "head_dim", head_dim)
             update_config(config, "num_key_value_heads", num_key_value_heads)
