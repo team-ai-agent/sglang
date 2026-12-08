@@ -49,7 +49,7 @@ For general environment setup, see the [SGLang Diffusion installation guide](/do
 
 ## 3. Model Deployment
 
-This section provides deployment configurations for NVIDIA GPUs and Intel Arc Pro B-Series GPUs(Battlemage, BMG).
+This section provides deployment configurations for NVIDIA GPUs and Intel Arc Pro B-Series GPUs (Battlemage, BMG).
 
 Serve the base Pi0.5 policy:
 
@@ -72,19 +72,11 @@ sglang serve lerobot/pi05_libero_base \
 Serve `lerobot/pi05_base` or `lerobot/pi05_libero_base` on Intel Arc Pro B-Series GPUs (BMG):
 
 ```bash Command
-sglang serve lerobot/pi05_base \
-  --model-type diffusion \
-  --warmup-mode off \
-  --host 127.0.0.1 \
-  --port 30000
+sglang serve lerobot/pi05_base
 ```
 
 ```bash Command
-sglang serve lerobot/pi05_libero_base \
-  --model-type diffusion \
-  --warmup-mode off \
-  --host 127.0.0.1 \
-  --port 30000
+sglang serve lerobot/pi05_libero_base
 ```
 
 These registered LeRobot checkpoints dispatch to the native `multimodal_gen` Pi0.5 pipeline automatically. The `--pipeline` / `--pipeline-class-name` flag is only an advanced override for local or private checkpoints that cannot be resolved from the model registry. Pi0.5 serving does not start a second SRT LLM serving engine.
