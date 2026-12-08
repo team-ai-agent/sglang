@@ -87,28 +87,6 @@ sgl-eval run gsm8k \\
 
   cells: [
     {
-      match: { hw: "arc_b", variant: "default", quant: "bf16", strategy: "high-throughput", nodes: "single" },
-      verified: false,
-      flags: [
-        "--model {{MODEL_NAME}}",
-        "--device xpu",
-        "--attention-backend intel_xpu",
-        "--host {{HOST_IP}}",
-        "--port {{PORT}}",
-      ],
-    },
-    {
-      match: { hw: "arc_b", variant: "default", quant: "fp8", strategy: "high-throughput", nodes: "single" },
-      verified: false,
-      flags: [
-        "--model {{MODEL_NAME}}",
-        "--device xpu",
-        "--attention-backend intel_xpu",
-        "--host {{HOST_IP}}",
-        "--port {{PORT}}",
-      ],
-    },
-    {
       match: { hw: "h200", variant: "default", quant: "bf16", strategy: "high-throughput", nodes: "single" },
       verified: true,
       flags: [
@@ -266,6 +244,28 @@ sgl-eval run gsm8k \\
       verified: false,
       flags: [
         "--model-path {{MODEL_NAME}}",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "default", quant: "bf16", strategy: "high-throughput", nodes: "single" },
+      verified: true,
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "default", quant: "fp8", strategy: "high-throughput", nodes: "single" },
+      verified: true,
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],

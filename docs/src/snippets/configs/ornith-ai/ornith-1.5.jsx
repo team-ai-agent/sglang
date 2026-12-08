@@ -3,11 +3,12 @@
 export const config = {
   modelName: "Ornith-1.5",
 
-  supportedHardware: ["h100", "h200", "xeon"],
+  supportedHardware: ["h100", "h200", "xeon", "arc_b"],
   hardware: [
     { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
+    { id: "arc_b", label: "BMG", vram: "24GB", vendor: "intel" },
   ],
-  runModes: (s) => s.hw === "xeon" ? ["python"] : ["python", "docker"],
+  runModes: (s) => s.hw === "xeon" || s.hw === "arc_b" ? ["python"] : ["python", "docker"],
 
   showPlaygroundLink: false,
 
@@ -73,7 +74,7 @@ export const config = {
   },
 
   playgroundFeatures: {
-    normalizeDeltas: (deltas, derived, base) => base.hw === "xeon" ? {} : deltas,
+    normalizeDeltas: (deltas, derived, base) => (base.hw === "xeon" || base.hw === "arc_b") ? {} : deltas,
   },
 
   cells: [
@@ -270,6 +271,63 @@ export const config = {
         "--tool-call-parser qwen3_coder",
         "--reasoning-parser qwen3",
         "--tp 6",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "9b", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model-path ornith-ai/Ornith-1.5-9B",
+        "--served-model-name {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--linear-attn-backend intel_xpu",
+        "--page-size 1",
+        "--tp 1",
+        "--mem-fraction-static 0.8",
+        "--tool-call-parser qwen3_coder",
+        "--reasoning-parser qwen3",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "35b", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model-path ornith-ai/Ornith-1.5-35B-A3B",
+        "--served-model-name {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--linear-attn-backend intel_xpu",
+        "--page-size 1",
+        "--tp 4",
+        "--mem-fraction-static 0.8",
+        "--tool-call-parser qwen3_coder",
+        "--reasoning-parser qwen3",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "35b", quant: "fp8", strategy: "balanced", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model-path ornith-ai/Ornith-1.5-35B-A3B-FP8",
+        "--served-model-name {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--linear-attn-backend intel_xpu",
+        "--page-size 1",
+        "--tp 2",
+        "--mem-fraction-static 0.8",
+        "--tool-call-parser qwen3_coder",
+        "--reasoning-parser qwen3",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
