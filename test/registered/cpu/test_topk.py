@@ -127,9 +127,15 @@ class TestBiasedGroupedTopK(CustomTestCase):
             for bias_dtype in [torch.float32, torch.bfloat16]:
                 for gating_dtype in [torch.float32, torch.bfloat16]:
                     for routed_scaling_factor in [None, 1.125]:
-                        for E_num in [128, 160, 192, 256, 384]:
+                        for M, E_num in [
+                            (34, 128),
+                            (25, 160),
+                            (34, 192),
+                            (34, 256),
+                            (34, 384),
+                        ]:
                             self._run_single_test(
-                                25,
+                                M,
                                 E_num,
                                 8,
                                 8,
