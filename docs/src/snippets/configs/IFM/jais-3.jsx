@@ -10,9 +10,10 @@ export const config = {
 
   latencyPercentile: "P50",
 
-  supportedHardware: ["h100", "xeon"],
+  supportedHardware: ["h100", "xeon", "arc_b"],
   hardware: [
     { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
+    { id: "arc_b", label: "BMG", vram: "24GB", vendor: "intel" },
   ],
   runModes: ["python"],
 
@@ -95,11 +96,11 @@ sgl-eval run gsm8k \\
   },
 
   playgroundFeatures: {
-    normalizeDeltas: (deltas, derived, base) => base.hw === "xeon" ? {} : deltas,
+    normalizeDeltas: (deltas, derived, base) => (base.hw === "xeon" || base.hw === "arc_b") ? {} : deltas,
     // CP is unsupported/unvalidated for the xLLM path. DP-attention and
     // alternate MoE backends are also intentionally omitted until validated.
     attention: {
-      showWhen: (base) => base.hw !== "xeon",
+      showWhen: (base) => base.hw !== "xeon" && base.hw !== "arc_b",
       knobs: [
         {
           id: "tp",
@@ -125,7 +126,7 @@ sgl-eval run gsm8k \\
     // expert parallelism disabled on the dense variants.
     // The MoVA recipe runs with EP=2. The 375B recipe is two-node TP=16 with EP=16.
     moe: {
-      showWhen: (base) => base.hw !== "xeon",
+      showWhen: (base) => base.hw !== "xeon" && base.hw !== "arc_b",
       ep: {
         label: "EP",
         values: [
@@ -179,7 +180,7 @@ sgl-eval run gsm8k \\
     },
 
     speculative: {
-      showWhen: (base) => base.hw !== "xeon",
+      showWhen: (base) => base.hw !== "xeon" && base.hw !== "arc_b",
       options: [
         { id: "current", label: "Inherited from base" },
         { id: "off", label: "Off" },
@@ -191,7 +192,7 @@ sgl-eval run gsm8k \\
     },
 
     pdDisagg: {
-      showWhen: (base) => base.hw !== "xeon",
+      showWhen: (base) => base.hw !== "xeon" && base.hw !== "arc_b",
       modes: [
         { id: "off", label: "Off" },
         { id: "prefill", label: "Prefill role" },
@@ -215,7 +216,7 @@ sgl-eval run gsm8k \\
     },
 
     hicache: {
-      showWhen: (base) => base.hw !== "xeon",
+      showWhen: (base) => base.hw !== "xeon" && base.hw !== "arc_b",
       backends: [
         { id: null, label: "Auto" },
         { id: "file", label: "File" },
@@ -375,6 +376,66 @@ sgl-eval run gsm8k \\
         "--device cpu",
         "--disable-overlap-schedule",
         "--tp 6",
+        "--reasoning-parser k2_horizon",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "0.9b", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--tp 1",
+        "--dtype bfloat16",
+        "--reasoning-parser k2_horizon",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "3.7b", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--tp 1",
+        "--dtype bfloat16",
+        "--reasoning-parser k2_horizon",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "7b", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--tp 1",
+        "--dtype bfloat16",
+        "--reasoning-parser k2_horizon",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "32b", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--tp 4",
+        "--dtype bfloat16",
         "--reasoning-parser k2_horizon",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",

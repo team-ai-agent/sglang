@@ -68,9 +68,9 @@ export const config = {
   },
 
   playgroundFeatures: {
-    normalizeDeltas: (deltas, derived, base) => base.hw === "xeon" ? {} : deltas,
+    normalizeDeltas: (deltas, derived, base) => (base.hw === "xeon" || base.hw === "arc_b") ? {} : deltas,
     attention: {
-      showWhen: (base) => base.hw !== "xeon",
+      showWhen: (base) => base.hw !== "xeon" && base.hw !== "arc_b",
       knobs: [
         { id: "tp", label: "TP", values: [null, 1, 2, 4, 8] },
       ],
@@ -82,7 +82,7 @@ export const config = {
       ],
     },
     pdDisagg: {
-      showWhen: (base) => base.hw !== "xeon",
+      showWhen: (base) => base.hw !== "xeon" && base.hw !== "arc_b",
       modes: [
         { id: "off", label: "Off" },
         { id: "prefill", label: "Prefill role" },
@@ -95,7 +95,7 @@ export const config = {
       ibDevices: [{ id: "auto", label: "Auto" }, "mlx5_0", "mlx5_7"],
     },
     hicache: {
-      showWhen: (base) => base.hw !== "xeon",
+      showWhen: (base) => base.hw !== "xeon" && base.hw !== "arc_b",
       backends: [
         { id: null, label: "Auto" },
         { id: "file", label: "File" },
@@ -113,31 +113,6 @@ export const config = {
   },
 
   cells: [
-    {
-      match: { hw: "arc_b", variant: "3b", quant: "bf16", strategy: "balanced", nodes: "single" },
-      verified: false,
-      env: [],
-      flags: [
-        "--model {{MODEL_NAME}}",
-        "--device xpu",
-        "--attention-backend intel_xpu",
-        "--host {{HOST_IP}}",
-        "--port {{PORT}}",
-      ],
-    },
-    {
-      match: { hw: "arc_b", variant: "8b", quant: "bf16", strategy: "balanced", nodes: "single" },
-      verified: false,
-      env: [],
-      flags: [
-        "--model {{MODEL_NAME}}",
-        "--device xpu",
-        "--attention-backend intel_xpu",
-        "--mem-fraction-static 0.8",
-        "--host {{HOST_IP}}",
-        "--port {{PORT}}",
-      ],
-    },
     {
       match: { hw: "h200", variant: "3b", quant: "bf16", strategy: "balanced", nodes: "single" },
       verified: true,
@@ -266,6 +241,54 @@ export const config = {
         "--reasoning-parser auto",
         "--tool-call-parser auto",
         "--tp 6",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "3b", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--tp 1",
+        "--mem-fraction-static 0.8",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "8b", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--tp 1",
+        "--mem-fraction-static 0.8",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "30b", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--tp 4",
+        "--mem-fraction-static 0.8",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
