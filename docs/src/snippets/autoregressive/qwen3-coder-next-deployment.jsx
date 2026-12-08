@@ -18,13 +18,10 @@ export const Qwen3CoderNextDeployment = () => {
     quantization: {
       name: 'quantization',
       title: 'Quantization',
-      getDynamicItems: (values) => {
-        const isArcB = values.hardware === 'arc_b';
-        return [
-          { id: 'bf16', label: 'BF16', default: true },
-          { id: 'fp8', label: 'FP8', default: false, disabled: isArcB }
-        ];
-      }
+      items: [
+        { id: 'bf16', label: 'BF16', default: true },
+        { id: 'fp8', label: 'FP8', default: false }
+      ]
     },
     toolcall: {
       name: 'toolcall',
@@ -58,7 +55,7 @@ export const Qwen3CoderNextDeployment = () => {
       mi325x: { bf16: { tp: 2 }, fp8: { tp: 1 } },
       mi355x: { bf16: { tp: 2 }, fp8: { tp: 1 } },
       xeon: { bf16: { tp: 3 }, fp8: { tp: 3 } },
-      arc_b: { bf16: { tp: 8 } }
+      arc_b: { bf16: { tp: 8 }, fp8: { tp: 4 } }
     }
   };
 
@@ -86,6 +83,9 @@ export const Qwen3CoderNextDeployment = () => {
 
     if (hardware === 'arc_b') {
       cmd += ` \\\n  --device xpu \\\n  --attention-backend intel_xpu \\\n  --linear-attn-backend intel_xpu`;
+      if (quantization === 'fp8') {
+        cmd += ` \\\n  --page-size 1`;
+      }
     }
 
     // TP setting
@@ -93,7 +93,7 @@ export const Qwen3CoderNextDeployment = () => {
       cmd += ` \\\n  --tp ${quantConfig.tp}`;
     }
 
-    if (hardware === 'arc_b') {
+    if (hardware === 'arc_b' && quantization === 'bf16') {
       cmd += ` \\\n  --mem-fraction-static 0.92 \\\n  --max-running-requests 4`;
     }
 
@@ -179,13 +179,7 @@ export const Qwen3CoderNextDeployment = () => {
   }, []);
 
   const handleRadioChange = (optionName, value) => {
-    setValues((prev) => {
-      const next = { ...prev, [optionName]: value };
-      if (optionName === 'hardware' && value === 'arc_b') {
-        next.quantization = 'bf16';
-      }
-      return next;
-    });
+    setValues((prev) => ({ ...prev, [optionName]: value }));
   };
 
   const handleCheckboxChange = (optionName, itemId, isChecked) => {

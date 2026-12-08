@@ -78,7 +78,8 @@ export const Qwen3VLDeployment = () => {
       mi300x: { tp: 1, ep: 0, bf16: true, fp8: true },
       mi325x: { tp: 1, ep: 0, bf16: true, fp8: true },
       mi355x: { tp: 1, ep: 0, bf16: true, fp8: true },
-      xeon: { tp: 3, ep: 0, bf16: true, fp8: true }
+      xeon: { tp: 3, ep: 0, bf16: true, fp8: true },
+      arc_b: { tp: 4, fp8Tp: 2, ep: 0, bf16: true, fp8: true }
     },
     '32b': {
       baseName: '32B',
@@ -90,7 +91,8 @@ export const Qwen3VLDeployment = () => {
       mi300x: { tp: 1, ep: 0, bf16: true, fp8: true },
       mi325x: { tp: 1, ep: 0, bf16: true, fp8: true },
       mi355x: { tp: 1, ep: 0, bf16: true, fp8: true },
-      xeon: { tp: 6, ep: 0, bf16: true, fp8: true }
+      xeon: { tp: 6, ep: 0, bf16: true, fp8: true },
+      arc_b: { tp: 4, ep: 0, bf16: true, fp8: true }
     },
     '8b': {
       baseName: '8B',
@@ -134,11 +136,15 @@ export const Qwen3VLDeployment = () => {
   };
 
   const arcBModels = {
-    '32b': { bf16: false, fp8: true, thinking: ['instruct'] },
+    '30b': { bf16: true, fp8: true, thinking: ['instruct', 'thinking'] },
+    '32b': { bf16: true, fp8: true, thinking: ['instruct', 'thinking'] },
     '8b': { bf16: true, fp8: true, thinking: ['thinking'] },
     '4b': { bf16: true, fp8: true, thinking: ['instruct', 'thinking'] },
     '2b': { bf16: true, fp8: false, thinking: ['thinking'] }
   };
+
+  const isArcB32bFp8Instruct = (v) =>
+    v.hardware === 'arc_b' && v.modelsize === '32b' && v.quantization === 'fp8' && v.thinking === 'instruct';
 
   const getDisplayOptions = (values) => {
     const displayOptions = { ...options };
@@ -165,7 +171,7 @@ export const Qwen3VLDeployment = () => {
           disabled: !selectedModel || !selectedModel.thinking.includes(item.id)
         }))
       };
-      if (values.modelsize === '32b') {
+      if (isArcB32bFp8Instruct(values)) {
         displayOptions.toolcall = {
           ...options.toolcall,
           items: options.toolcall.items.map(item => ({ ...item, disabled: item.id !== 'disabled' }))
@@ -217,7 +223,7 @@ export const Qwen3VLDeployment = () => {
       if (optionName === 'modelsize' && !arcBModels[value]) return prev;
       if (optionName === 'quantization' && !supportedModel[value]) return prev;
       if (optionName === 'thinking' && !supportedModel.thinking.includes(value)) return prev;
-      if (optionName === 'toolcall' && prev.modelsize === '32b' && value !== 'disabled') return prev;
+      if (optionName === 'toolcall' && isArcB32bFp8Instruct(prev) && value !== 'disabled') return prev;
     }
     const next = { ...prev, [optionName]: value };
     if (optionName === 'hardware' && value === 'arc_b') {
@@ -227,7 +233,7 @@ export const Qwen3VLDeployment = () => {
       const supportedModel = arcBModels[next.modelsize];
       if (!supportedModel[next.quantization]) next.quantization = supportedModel.bf16 ? 'bf16' : 'fp8';
       if (!supportedModel.thinking.includes(next.thinking)) next.thinking = supportedModel.thinking[0];
-      if (next.modelsize === '32b') next.toolcall = 'disabled';
+      if (isArcB32bFp8Instruct(next)) next.toolcall = 'disabled';
     }
     return next;
   };
@@ -242,7 +248,7 @@ export const Qwen3VLDeployment = () => {
     const commandKey = `${hardware}-${modelsize}-${quantization}-${thinking}`;
     const isXeon = hardware === 'xeon';
 
-    if (hardware === 'arc_b' && modelsize === '32b') {
+    if (isArcB32bFp8Instruct(values)) {
       if (Object.entries(bmgSelection).some(([key, value]) => values[key] !== value)) {
         return '# Select 32B, FP8, Instruct and disabled tool calling for the validated BMG recipe.';
       }
@@ -276,6 +282,10 @@ export const Qwen3VLDeployment = () => {
     const thinkingSuffix = thinking === 'thinking' ? '-Thinking' : '-Instruct';
     const modelName = `Qwen/Qwen3-VL-${config.baseName}${thinkingSuffix}${quantSuffix}`;
     const isArcB = hardware === 'arc_b';
+    const resolvedTp =
+      quantization === 'fp8' && hwConfig.fp8Tp !== undefined
+        ? hwConfig.fp8Tp
+        : hwConfig.tp;
 
     let cmd = 'python -m sglang.launch_server \\\n';
     cmd += `  --model ${modelName}`;
@@ -283,14 +293,17 @@ export const Qwen3VLDeployment = () => {
       cmd += ` \\\n  --device cpu \\\n  --disable-overlap-schedule`;
     } else if (isArcB) {
       cmd += ` \\\n  --device xpu \\\n  --attention-backend intel_xpu`;
+      if (resolvedTp > 1) {
+        cmd += ` \\\n  --page-size 64`;
+      }
     }
 
-    if (hwConfig.tp > 1) {
-      cmd += ` \\\n  --tp ${hwConfig.tp}`;
+    if (resolvedTp > 1) {
+      cmd += ` \\\n  --tp ${resolvedTp}`;
     }
 
     let ep = hwConfig.ep;
-    if (quantization === 'fp8' && hwConfig.tp === 8) {
+    if (quantization === 'fp8' && resolvedTp === 8) {
       ep = 2;
     }
 

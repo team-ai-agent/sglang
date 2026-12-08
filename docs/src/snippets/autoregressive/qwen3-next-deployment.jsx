@@ -38,15 +38,10 @@ export const Qwen3NextDeployment = () => {
       title: 'Thinking Capabilities',
       getDynamicItems: (values) => values.hardware === 'a3'
         ? [{ id: 'instruct', label: 'Instruct', subtitle: 'General Purpose', default: true }]
-        : values.hardware === 'arc_b' && values.quantization === 'fp8'
-          ? [
-              { id: 'instruct', label: 'Instruct', subtitle: 'General Purpose', default: false, disabled: true, disabledReason: 'Only Thinking FP8 is validated on BMG' },
-              { id: 'thinking', label: 'Thinking', subtitle: 'Reasoning / CoT', default: true }
-            ]
-          : [
-              { id: 'instruct', label: 'Instruct', subtitle: 'General Purpose', default: true },
-              { id: 'thinking', label: 'Thinking', subtitle: 'Reasoning / CoT', default: false }
-            ],
+        : [
+            { id: 'instruct', label: 'Instruct', subtitle: 'General Purpose', default: true },
+            { id: 'thinking', label: 'Thinking', subtitle: 'Reasoning / CoT', default: false }
+          ],
       commandRule: (value) => value === 'thinking' ? '--reasoning-parser qwen3' : null
     },
     toolcall: {
@@ -209,10 +204,6 @@ export const Qwen3NextDeployment = () => {
       return `${npuSetup.join('\n')}\n\n${npuEnv.map((env) => `export ${env}`).join('\n')}\n\npython3 -m sglang.launch_server \\\n${npuFlags.map((flag) => `  ${flag}`).join(' \\\n')}`;
     }
 
-    if (hardware === 'arc_b' && quantization === 'fp8' && thinking !== 'thinking') {
-      return '# Only Qwen3-Next-80B-A3B-Thinking-FP8 has been validated on BMG for FP8.';
-    }
-
     const quantSuffix = quantization === 'fp8' ? '-FP8' : '';
     const thinkingSuffix = thinking === 'thinking' ? '-Thinking' : '-Instruct';
     const modelName = `Qwen/Qwen3-Next-${modelSizeConfig.baseName}${thinkingSuffix}${quantSuffix}`;
@@ -327,9 +318,6 @@ export const Qwen3NextDeployment = () => {
 
   const handleRadioChange = (optionName, value) => {
     setValues((prev) => {
-      if (optionName === 'quantization' && prev.hardware === 'arc_b' && value === 'fp8') {
-        return { ...prev, quantization: 'fp8', thinking: 'thinking' };
-      }
       if (optionName !== 'hardware') {
         return { ...prev, [optionName]: value };
       }

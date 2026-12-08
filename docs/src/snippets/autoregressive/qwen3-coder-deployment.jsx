@@ -19,6 +19,10 @@ export const Qwen3CoderDeployment = () => {
       items: [
         { id: '480b', label: '480B', subtitle: 'MOE', default: true },
         { id: '30b', label: '30B', subtitle: 'MOE', default: false }
+      ],
+      getDynamicItems: (values) => [
+        { id: '480b', label: '480B', subtitle: 'MOE', default: true, disabled: values.hardware === 'arc_b' },
+        { id: '30b', label: '30B', subtitle: 'MOE', default: false }
       ]
     },
     quantization: {
@@ -29,7 +33,7 @@ export const Qwen3CoderDeployment = () => {
         const isArcB = values.hardware === 'arc_b';
         return [
           { id: 'bf16', label: 'BF16', default: true },
-          { id: 'fp8', label: 'FP8', default: false, disabled: isArcB, disabledReason: '' },
+          { id: 'fp8', label: 'FP8', default: false, disabled: false, disabledReason: '' },
           { id: 'nvfp4', label: 'NVFP4', default: false, disabled: isXeon || isArcB, disabledReason: isXeon ? 'FP4 is not supported on Xeon' : '' }
         ];
       }
@@ -61,7 +65,7 @@ export const Qwen3CoderDeployment = () => {
       mi325x: { tp: 1 },
       mi355x: { tp: 1 },
       xeon: { tp: 3 },
-      arc_b: { tp: 4 }
+      arc_b: { tp: 4, fp8Tp: 2 }
     }
   };
 
@@ -77,10 +81,6 @@ export const Qwen3CoderDeployment = () => {
 
     if (!hwConfig) {
       return `# Configuration not available: ${modelSize.toUpperCase()} model has not been verified on ${hardware.toUpperCase()}.`;
-    }
-
-    if (isArcB && quantization !== 'bf16') {
-      return `# Only BF16 has been validated on BMG for Qwen3-Coder-30B-A3B-Instruct.`;
     }
 
     // NVFP4 is only available on NVIDIA hardware
@@ -115,10 +115,16 @@ export const Qwen3CoderDeployment = () => {
 
     if (isArcB) {
       cmd += ` \\\n  --device xpu \\\n  --attention-backend intel_xpu`;
+      if (quantization === 'fp8') {
+        cmd += ` \\\n  --page-size 64`;
+      }
     }
 
     // TP setting
-    cmd += ` \\\n  --tp ${hwConfig.tp}`;
+    const tp = isArcB && quantization === 'fp8' && hwConfig.fp8Tp !== undefined
+      ? hwConfig.fp8Tp
+      : hwConfig.tp;
+    cmd += ` \\\n  --tp ${tp}`;
 
     // EP settings
     const ep = hwConfig.ep || (quantization === 'nvfp4' ? 1 : null);
@@ -228,7 +234,9 @@ export const Qwen3CoderDeployment = () => {
       const next = { ...prev, [optionName]: value };
       if (optionName === 'hardware' && value === 'arc_b') {
         next.modelSize = '30b';
-        next.quantization = 'bf16';
+        if (next.quantization === 'nvfp4') {
+          next.quantization = 'bf16';
+        }
       }
       return next;
     });
