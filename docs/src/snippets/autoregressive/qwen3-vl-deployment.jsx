@@ -246,11 +246,7 @@ export const Qwen3VLDeployment = () => {
       if (Object.entries(bmgSelection).some(([key, value]) => values[key] !== value)) {
         return '# Select 32B, FP8, Instruct and disabled tool calling for the validated BMG recipe.';
       }
-      return 'UR_L0_USE_COPY_ENGINE=0 \\\n' +
-        'UR_L0_USE_IMMEDIATE_COMMANDLISTS=0 \\\n' +
-        'UR_L0_USE_DRIVER_COUNTER_BASED_EVENTS=0 \\\n' +
-        'UR_L0_DISABLE_EVENTS_CACHING=1 \\\n' +
-        'sglang serve \\\n' +
+      return 'sglang serve \\\n' +
         '  --model Qwen/Qwen3-VL-32B-Instruct-FP8 \\\n' +
         '  --device xpu \\\n' +
         '  --attention-backend intel_xpu \\\n' +

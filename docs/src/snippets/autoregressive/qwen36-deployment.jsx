@@ -235,13 +235,13 @@ export const Qwen36Deployment = () => {
 
     if (hardware === 'arc_b') {
       if (modelSize === '27b' && quantization === 'bf16' && speculative === 'disabled') {
-        return 'UR_L0_USE_COPY_ENGINE=0 UR_L0_USE_IMMEDIATE_COMMANDLISTS=0 UR_L0_USE_DRIVER_COUNTER_BASED_EVENTS=0 UR_L0_DISABLE_EVENTS_CACHING=1 sglang serve --model-path Qwen/Qwen3.6-27B \\\n  --device xpu --attention-backend intel_xpu \\\n  --tp 4 --linear-attn-backend intel_xpu --page-size 1 --reasoning-parser qwen3 \\\n  --context-length 16384 --mem-fraction-static 0.8 --max-running-requests 4';
+        return 'sglang serve --model-path Qwen/Qwen3.6-27B \\\n  --device xpu --attention-backend intel_xpu \\\n  --tp 4 --linear-attn-backend intel_xpu --page-size 1 --reasoning-parser qwen3 \\\n  --context-length 16384 --mem-fraction-static 0.8 --max-running-requests 4';
       }
       if (modelSize !== '35b-a3b' || !['bf16', 'fp8'].includes(quantization) || speculative !== 'disabled') {
         return '# Select BMG 35B-A3B BF16/FP8 or 27B BF16 without speculative decoding';
       }
       if (quantization === 'fp8') {
-        return 'UR_L0_USE_COPY_ENGINE=0 sglang serve --model-path Qwen/Qwen3.6-35B-A3B-FP8 \\\n  --device xpu --attention-backend intel_xpu \\\n  --tp 4 --linear-attn-backend intel_xpu --page-size 1 \\\n  --context-length 16384 --mem-fraction-static 0.8 --max-running-requests 4';
+        return 'sglang serve --model-path Qwen/Qwen3.6-35B-A3B-FP8 \\\n  --device xpu --attention-backend intel_xpu \\\n  --tp 4 --linear-attn-backend intel_xpu --page-size 1 \\\n  --context-length 16384 --mem-fraction-static 0.8 --max-running-requests 4';
       }
       return 'sglang serve --model-path Qwen/Qwen3.6-35B-A3B \\\n  --device xpu --attention-backend intel_xpu \\\n  --tp 4 --linear-attn-backend intel_xpu --page-size 1 \\\n  --context-length 16384 --mem-fraction-static 0.8 --max-running-requests 4';
     }

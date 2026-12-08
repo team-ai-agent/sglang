@@ -331,13 +331,13 @@ export const Qwen3Deployment = () => {
       if (quantization !== 'bf16' || category !== 'base' || reasoningParser !== 'disabled' || toolcall !== 'disabled') {
         return '# Select the validated BMG 14B BF16 configuration';
       }
-      return 'UR_L0_USE_COPY_ENGINE=0 UR_L0_USE_IMMEDIATE_COMMANDLISTS=0 UR_L0_USE_DRIVER_COUNTER_BASED_EVENTS=0 UR_L0_DISABLE_EVENTS_CACHING=1 sglang serve --model Qwen/Qwen3-14B \\\n  --device xpu --attention-backend intel_xpu --tp 4 --page-size 64 \\\n  --context-length 16384 --mem-fraction-static 0.8 --max-running-requests 4';
+      return 'sglang serve --model Qwen/Qwen3-14B \\\n  --device xpu --attention-backend intel_xpu --tp 4 --page-size 64 \\\n  --context-length 16384 --mem-fraction-static 0.8 --max-running-requests 4';
     }
     if (hardware === 'arc_b' && modelsize === '32b' && quantization === 'fp8') {
       if (modelsize !== '32b' || category !== 'base' || reasoningParser !== 'disabled' || toolcall !== 'disabled') {
         return '# Select the validated BMG 32B FP8 configuration';
       }
-      return 'UR_L0_USE_COPY_ENGINE=0 sglang serve --model Qwen/Qwen3-32B-FP8 \\\n  --device xpu --attention-backend intel_xpu --tp 4 --page-size 64 \\\n  --context-length 16384 --mem-fraction-static 0.8 --max-running-requests 4';
+      return 'sglang serve --model Qwen/Qwen3-32B-FP8 \\\n  --device xpu --attention-backend intel_xpu --tp 4 --page-size 64 \\\n  --context-length 16384 --mem-fraction-static 0.8 --max-running-requests 4';
     }
     const isArcBNewModel = hardware === 'arc_b' && ['14b', '4b', '1.7b', '0.6b'].includes(modelsize);
     const effectiveQuantization = hardware === 'arc_b' && !isArcBNewModel ? 'bf16' : quantization;

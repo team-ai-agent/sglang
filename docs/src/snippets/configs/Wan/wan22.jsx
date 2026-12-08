@@ -60,13 +60,7 @@ export const config = (() => {
       flags,
       gpus,
       topology: { tp_size: tp, ulysses_degree: sp, ring_degree: 1 },
-      env: bmg ? [
-        "UR_L0_USE_COPY_ENGINE=0",
-        "UR_L0_USE_IMMEDIATE_COMMANDLISTS=0",
-        "UR_L0_USE_DRIVER_COUNTER_BASED_EVENTS=0",
-        "UR_L0_DISABLE_EVENTS_CACHING=1",
-        "SGLANG_DIFFUSION_PLATFORM_OVERRIDE=xpu",
-      ] : xeon ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu"] : [],
+      env: bmg ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=xpu"] : xeon ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu"] : [],
       errors: bmg && (s.variant !== "ti2v-5b" || s.lora !== "none")
         ? ["BMG covers only TI2V 5B text-to-video without LoRA."] : [],
       warnings: ascend ? ["Ascend recipes count NPU chips; one A3 card has two chips."] : [],
