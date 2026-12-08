@@ -22,7 +22,7 @@ export const Qwen3CoderNextDeployment = () => {
         const isArcB = values.hardware === 'arc_b';
         return [
           { id: 'bf16', label: 'BF16', default: true },
-          { id: 'fp8', label: 'FP8', default: false, disabled: isArcB, disabledReason: isArcB ? 'Only BF16 is validated on BMG' : '' }
+          { id: 'fp8', label: 'FP8', default: false, disabled: isArcB }
         ];
       }
     },

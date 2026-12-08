@@ -101,8 +101,8 @@ export const config = (() => {
         scope: "base",
         default: "t2v-14b",
         options: [
-          { id: "t2v-14b", label: "T2V A14B", disabled: (s) => s.hw === "arc_b", disableReason: "Only TI2V 5B text-to-video was validated on BMG." },
-          { id: "i2v-14b", label: "I2V A14B", disabled: (s) => s.hw === "arc_b", disableReason: "Only TI2V 5B text-to-video was validated on BMG." },
+          { id: "t2v-14b", label: "T2V A14B", disabled: (s) => s.hw === "arc_b" },
+          { id: "i2v-14b", label: "I2V A14B", disabled: (s) => s.hw === "arc_b" },
           { id: "ti2v-5b", label: "TI2V 5B" },
         ],
       },

@@ -89,9 +89,9 @@ export const config = (() => {
         scope: "base",
         default: "t2v-14b",
         options: [
-          { id: "t2v-14b", label: "T2V 14B", disabled: (s) => s.hw === "arc_b", disableReason: "Only T2V 1.3B was validated on BMG." },
+          { id: "t2v-14b", label: "T2V 14B", disabled: (s) => s.hw === "arc_b" },
           { id: "t2v-1_3b", label: "T2V 1.3B" },
-          { id: "i2v-14b", label: "I2V 14B", disabled: (s) => s.hw === "arc_b", disableReason: "Only T2V 1.3B was validated on BMG." },
+          { id: "i2v-14b", label: "I2V 14B", disabled: (s) => s.hw === "arc_b" },
         ],
       },
       {

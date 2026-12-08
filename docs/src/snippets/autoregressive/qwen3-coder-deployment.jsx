@@ -29,8 +29,8 @@ export const Qwen3CoderDeployment = () => {
         const isArcB = values.hardware === 'arc_b';
         return [
           { id: 'bf16', label: 'BF16', default: true },
-          { id: 'fp8', label: 'FP8', default: false, disabled: isArcB, disabledReason: isArcB ? 'Only BF16 is validated on BMG' : '' },
-          { id: 'nvfp4', label: 'NVFP4', default: false, disabled: isXeon || isArcB, disabledReason: isXeon ? 'FP4 is not supported on Xeon' : isArcB ? 'FP4 is not supported on BMG' : '' }
+          { id: 'fp8', label: 'FP8', default: false, disabled: isArcB, disabledReason: '' },
+          { id: 'nvfp4', label: 'NVFP4', default: false, disabled: isXeon || isArcB, disabledReason: isXeon ? 'FP4 is not supported on Xeon' : '' }
         ];
       }
     },
