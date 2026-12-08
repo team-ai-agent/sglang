@@ -59,22 +59,6 @@ export const Llama31Deployment = () => {
     }
   };
 
-  const normalizeSelection = (selection) => {
-    const next = { ...selection };
-    if (!options.quantization.items.some(item => item.id === next.quantization)) {
-      next.quantization = 'bf16';
-    }
-    if (next.hardware === 'xeon' || next.hardware === 'arc_b') {
-      next.quantization = 'bf16';
-      next.optimization = 'basic';
-    }
-    if (next.hardware === 'arc_b') {
-      next.modelsize = '8b';
-      next.category = 'instruct';
-    }
-    return next;
-  };
-
   const getDisplayOptions = (values) => {
     const displayOptions = {
       ...options,
@@ -96,8 +80,7 @@ export const Llama31Deployment = () => {
         ...options.quantization,
         items: options.quantization.items.map(item => ({
           ...item,
-          disabled:
-            (values.hardware === 'xeon' || values.hardware === 'arc_b') && item.id !== 'bf16'
+          disabled: (values.hardware === 'xeon' && item.id === 'fp8') || (values.hardware === 'arc_b' && item.id !== 'bf16')
         }))
       },
       optimization: {
@@ -140,17 +123,30 @@ export const Llama31Deployment = () => {
   }, []);
 
   const handleRadioChange = (optionName, value) => {
-    setValues(prev => normalizeSelection({ ...prev, [optionName]: value }));
+    setValues(prev => {
+      const next = { ...prev, [optionName]: value };
+      if (optionName === 'hardware' && value === 'xeon') {
+        next.quantization = 'bf16';
+        next.optimization = 'basic';
+      }
+      if (optionName === 'hardware' && value === 'arc_b') {
+        next.modelsize = '8b';
+        next.category = 'instruct';
+        next.quantization = 'bf16';
+        next.optimization = 'basic';
+      }
+      return next;
+    });
   };
 
   // Generate command
   const generateCommand = () => {
-    const { hardware, optimization, modelsize, category, toolcall, quantization } = normalizeSelection(values);
+    const { hardware, optimization, modelsize, category, toolcall, quantization } = values;
 
     const isAMD = hardware === 'mi300x' || hardware === 'mi325x' || hardware === 'mi355x';
 
     const isXeon = hardware === 'xeon';
-    const effectiveModelSize = hardware === 'arc_b' ? '8b' : modelsize;
+    const effectiveModelSize = modelsize;
 
     // Model size mapping
     const sizeMap = {
