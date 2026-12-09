@@ -83,7 +83,7 @@ export const config = {
           disabled: (sel) => sel.hw === "xeon" || sel.hw === "arc_b" ||
             (sel.hw === "rtx5090" && !String(sel.quant).startsWith("nvfp4")),
           disableReason: (sel) => sel.hw === "xeon" || sel.hw === "arc_b"
-            ? "Speculative decoding is not validated on this hardware"
+            ? "Speculative decoding is not supported on this hardware"
             : "On the 32GB RTX 5090 the MTP head only fits on top of the NVFP4 weights",
           // EAGLE and DSPARK need opposite mem-fraction corrections on the
           // 5090 (EAGLE starves the state pool at boot and wants it UP;
@@ -141,7 +141,7 @@ export const config = {
           disabled: (sel) => sel.hw === "xeon" || sel.hw === "arc_b" ||
             (sel.hw === "rtx5090" && !String(sel.quant).startsWith("nvfp4")),
           disableReason: (sel) => sel.hw === "xeon" || sel.hw === "arc_b"
-            ? "Speculative decoding is not validated on this hardware"
+            ? "Speculative decoding is not supported on this hardware"
             : "On the 32GB RTX 5090 the DSpark draft model only fits on top of the NVFP4 weights",
           stripPrefixes: (sel) =>
             sel.hw === "rtx5090"
@@ -201,7 +201,7 @@ export const config = {
           disabled: (sel) => sel.hw === "xeon" || sel.hw === "arc_b" ||
             (sel.hw === "rtx5090" && !String(sel.quant).startsWith("nvfp4")),
           disableReason: (sel) => sel.hw === "xeon" || sel.hw === "arc_b"
-            ? "Speculative decoding is not validated on this hardware"
+            ? "Speculative decoding is not supported on this hardware"
             : "On the 32GB RTX 5090 the DFlash2 draft model only fits on top of the NVFP4 weights",
           // fp32 needs the balanced ratio overridden, so that family is
           // stripped as well and re-emitted below.
@@ -1068,7 +1068,6 @@ export const config = {
         "--device xpu",
         "--attention-backend intel_xpu",
         "--linear-attn-backend intel_xpu",
-        "--page-size 1",
         "--tp 4",
         "--mem-fraction-static 0.8",
         "--reasoning-parser qwen3",
@@ -1087,7 +1086,6 @@ export const config = {
         "--device xpu",
         "--attention-backend intel_xpu",
         "--linear-attn-backend intel_xpu",
-        "--page-size 1",
         "--tp 4",
         "--mem-fraction-static 0.8",
         "--reasoning-parser qwen3",

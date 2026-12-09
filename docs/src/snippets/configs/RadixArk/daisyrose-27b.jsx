@@ -45,7 +45,7 @@ export const config = {
         {
           id: "eagle", label: "EAGLE",
           disabled: (sel) => sel.hw === "arc_b",
-          disableReason: "Speculative decoding is not validated on this hardware",
+          disableReason: "Speculative decoding is not supported on this hardware",
           // EAGLE and DSPARK need opposite mem-fraction corrections on the
           // 32GB RTX 5090, so each option strips the cell's value and re-pins
           // its own.
@@ -72,7 +72,7 @@ export const config = {
         {
           id: "dspark", label: "DSPARK",
           disabled: (sel) => sel.hw === "arc_b",
-          disableReason: "Speculative decoding is not validated on this hardware",
+          disableReason: "Speculative decoding is not supported on this hardware",
           // The draft model is trained on Qwen3.8-27B; on DaisyRose-27B it is
           // accepted for 3.4-3.5 tokens per step.
           stripPrefixes: (sel) =>
@@ -535,7 +535,6 @@ export const config = {
         "--device xpu",
         "--attention-backend intel_xpu",
         "--linear-attn-backend intel_xpu",
-        "--page-size 1",
         "--tp 4",
         "--mem-fraction-static 0.8",
         "--host {{HOST_IP}}",
@@ -551,7 +550,6 @@ export const config = {
         "--device xpu",
         "--attention-backend intel_xpu",
         "--linear-attn-backend intel_xpu",
-        "--page-size 1",
         "--tp 2",
         "--mem-fraction-static 0.8",
         "--host {{HOST_IP}}",
