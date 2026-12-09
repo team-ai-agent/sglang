@@ -12,8 +12,8 @@ export const config = {
 
   supportedHardware: ["h100", "xeon", "arc_b"],
   hardware: [
-    { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
-    { id: "arc_b", label: "BMG", vram: "24GB", vendor: "intel" },
+    { id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" },
+    { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
   ],
   runModes: ["python"],
 
