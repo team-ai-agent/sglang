@@ -644,7 +644,6 @@ sgl-eval run aime25 \\
         "--model-path {{MODEL_NAME}}",
         "--device xpu",
         "--attention-backend intel_xpu",
-        "--page-size 64",
         "--trust-remote-code",
         "--reasoning-parser poolside_v1",
         "--tool-call-parser poolside_v1",
