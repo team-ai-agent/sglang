@@ -106,9 +106,7 @@ export const config = {
     },
     resource: {
       limits: { nodes: { min: 1, max: 1 }, gpus_per_node: { min: 1, max: 2 } },
-      verifiedRecipes: [
-        { id: "arc_b-tp2", hw: "arc_b", nodes: 1, gpus_per_node: 2, tp_size: 2, ulysses_degree: 1, ring_degree: 1, default: true },
-      ],
+      verifiedRecipes: [],
       autoTopology: (s) =>
         s.hw === "arc_b"
           ? {
