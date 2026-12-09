@@ -386,6 +386,7 @@ const config = {
       if (!requestVerified && !errors.length) warnings.push("This request shape is outside the verified HTTP matrix.");
       return {
         match: { hw: s.hw }, nnodes: Number(s.nodes), verified: serveVerified, flags,
+        env: s.hw === "arc_b" ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=xpu"] : [],
         builder: {
           topology,
           topologySummary: `TP ${topology.tp_size} · Ulysses ${topology.ulysses_degree} · Ring ${topology.ring_degree}`,

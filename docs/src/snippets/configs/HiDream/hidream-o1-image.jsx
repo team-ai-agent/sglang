@@ -70,6 +70,7 @@ export const config = {
       flags.push("--host {{HOST_IP}}", "--port {{PORT}}");
       return {
         match: { hw: s.hw }, nnodes: 1, verified, flags,
+        env: s.hw === "arc_b" ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=xpu"] : [],
         builder: {
           topology, errors,
           topologySummary: `TP ${topology.tp_size}; no sequence parallelism`,

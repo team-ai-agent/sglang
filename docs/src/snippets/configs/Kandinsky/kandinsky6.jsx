@@ -254,6 +254,7 @@ export const config = {
         match: { hw: s.hw },
         nnodes: Number(s.nodes),
         verified: requested,
+        env: s.hw === "arc_b" ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=xpu"] : [],
         flags: [
           `--model-path ${model}`,
           `--num-gpus ${Number(s.gpus_per_node)}`,

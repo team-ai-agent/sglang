@@ -29,7 +29,12 @@ export const config = (() => {
         "--attention-backend fa",
       );
     } else flags.push("--ulysses-degree=1", "--ring-degree=1");
-    return { flags, gpus, topology: { tp_size: tp, ulysses_degree: 1, ring_degree: 1 } };
+    return {
+      flags,
+      gpus,
+      topology: { tp_size: tp, ulysses_degree: 1, ring_degree: 1 },
+      env: s.hw === "arc_b" ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=xpu"] : [],
+    };
   };
   const defaults = {
     hw: "b200",

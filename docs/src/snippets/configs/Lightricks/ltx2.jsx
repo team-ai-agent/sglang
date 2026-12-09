@@ -14,7 +14,7 @@ export const config = (() => {
         ],
         gpus: 4,
         topology: { tp_size: 4, ulysses_degree: 1, ring_degree: 1 },
-        env: [],
+        env: ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=xpu"],
         errors: [],
       };
     }

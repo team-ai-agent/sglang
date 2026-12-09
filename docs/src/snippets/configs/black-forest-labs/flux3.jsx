@@ -309,7 +309,7 @@ return {
         nnodes: 1,
         verified: verified && !errors.length,
         verificationStatus: errors.length ? "error" : verified ? "verified" : "unverified",
-        env: [],
+        env: s.hw === "arc_b" ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=xpu"] : [],
         flags: [
           `--model-path ${modelOf(s)}`,
           ...parallel,
