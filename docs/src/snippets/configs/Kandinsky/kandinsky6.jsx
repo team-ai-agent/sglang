@@ -3,7 +3,7 @@ export const config = {
   supportedHardware: ["b200", "gb300", "rtxpro6000", "arc_b"],
   hardware: [
     { id: "rtxpro6000", label: "RTX PRO 6000", vram: "96GB", vendor: "blackwell" },
-    { id: "arc_b", label: "BMG", vram: "24GB", vendor: "intel" },
+    { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
   ],
   groupHardware: false,
   matchDims: [],

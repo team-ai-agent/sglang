@@ -2,7 +2,7 @@ export const config = {
   modelName: "HiDream-O1-Image",
   supportedHardware: ["h200", "arc_b"],
   hardware: [
-    { id: "arc_b", label: "BMG", vram: "24GB", vendor: "intel" },
+    { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
   ],
   groupHardware: false,
   matchDims: [],
