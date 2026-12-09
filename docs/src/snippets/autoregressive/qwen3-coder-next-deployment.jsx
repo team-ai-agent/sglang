@@ -83,9 +83,6 @@ export const Qwen3CoderNextDeployment = () => {
 
     if (hardware === 'arc_b') {
       cmd += ` \\\n  --device xpu \\\n  --attention-backend intel_xpu \\\n  --linear-attn-backend intel_xpu`;
-      if (quantization === 'fp8') {
-        cmd += ` \\\n  --page-size 1`;
-      }
     }
 
     // TP setting

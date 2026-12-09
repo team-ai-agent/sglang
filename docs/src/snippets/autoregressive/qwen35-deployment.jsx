@@ -84,7 +84,7 @@ export const Qwen35Deployment = () => {
         const arcBFp8 = isArcB && ['122b', '35b', '27b'].includes(values.model);
         return [
           { id: 'bf16', label: 'BF16', default: !hasFp8 || isXeon || (isArcB && !isArcB122b), disabled: isArcB122b,
-            disabledReason: isArcB122b ? 'Only FP8 is validated for 122B on BMG' : '' },
+            disabledReason: isArcB122b ? 'FP8 quantization is required for 122B on BMG' : '' },
           { id: 'fp8',  label: 'FP8',  default: (hasFp8 && !isXeon && !isArcB) || isArcB122b, disabled: !hasFp8 || (isArcB && !arcBFp8),
             disabledReason: 'No FP8 variant available for this model' },
           { id: 'fp4',  label: 'FP4',  default: false,   disabled: !hasFp4 || isXeon || isArcB,

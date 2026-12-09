@@ -257,7 +257,6 @@ export const Qwen3VLDeployment = () => {
         '  --device xpu \\\n' +
         '  --attention-backend intel_xpu \\\n' +
         '  --tp 4 \\\n' +
-        '  --page-size 64 \\\n' +
         '  --context-length 16384 \\\n' +
         '  --mem-fraction-static 0.8 \\\n' +
         '  --max-running-requests 4';
@@ -293,9 +292,6 @@ export const Qwen3VLDeployment = () => {
       cmd += ` \\\n  --device cpu \\\n  --disable-overlap-schedule`;
     } else if (isArcB) {
       cmd += ` \\\n  --device xpu \\\n  --attention-backend intel_xpu`;
-      if (resolvedTp > 1) {
-        cmd += ` \\\n  --page-size 64`;
-      }
     }
 
     if (resolvedTp > 1) {

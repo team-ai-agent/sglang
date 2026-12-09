@@ -34,7 +34,7 @@ export const Qwen3CoderDeployment = () => {
         return [
           { id: 'bf16', label: 'BF16', default: true },
           { id: 'fp8', label: 'FP8', default: false, disabled: false, disabledReason: '' },
-          { id: 'nvfp4', label: 'NVFP4', default: false, disabled: isXeon || isArcB, disabledReason: isXeon ? 'FP4 is not supported on Xeon' : '' }
+          { id: 'nvfp4', label: 'NVFP4', default: false, disabled: isXeon || isArcB, disabledReason: isXeon ? 'FP4 is not supported on Xeon' : isArcB ? 'FP4 is not supported on BMG' : '' }
         ];
       }
     },
@@ -115,9 +115,6 @@ export const Qwen3CoderDeployment = () => {
 
     if (isArcB) {
       cmd += ` \\\n  --device xpu \\\n  --attention-backend intel_xpu`;
-      if (quantization === 'fp8') {
-        cmd += ` \\\n  --page-size 64`;
-      }
     }
 
     // TP setting
