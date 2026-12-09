@@ -24,7 +24,7 @@ export const Qwen3Deployment = () => {
       mi325x: { tp: 1, ep: 0, bf16: true, fp8: true },
       mi355x: { tp: 1, ep: 0, bf16: true, fp8: true },
       xeon:   { tp: 3, ep: 0, bf16: true, fp8: true },
-      arc_b:  { tp: 4, fp8Tp: 2, ep: 0, bf16: true, fp8: true },
+      arc_b:  { tp: 4, ep: 0, bf16: true, fp8: true },
     },
     '32b': {
       baseName: '32B',
@@ -50,7 +50,7 @@ export const Qwen3Deployment = () => {
       mi325x: { tp: 1, ep: 0, bf16: true, fp8: true },
       mi355x: { tp: 1, ep: 0, bf16: true, fp8: true },
       xeon: { tp: 3, ep: 0, bf16: true, fp8: true },
-      arc_b: { tp: 4, fp8Tp: 1, ep: 0, bf16: true, fp8: true }
+      arc_b: { tp: 4, ep: 0, bf16: true, fp8: true }
     },
     '8b': {
       baseName: '8B',
@@ -360,9 +360,11 @@ export const Qwen3Deployment = () => {
       return `# Error: Unknown model size: ${modelsize}`;
     }
 
-    const hwConfig = hardware === 'arc_b' && quantization === 'fp8' && config[hardware]?.fp8Tp !== undefined
-      ? { ...config[hardware], tp: config[hardware].fp8Tp }
-      : config[hardware];
+    let hwConfig = config[hardware];
+    if (hardware === 'arc_b' && quantization === 'fp8') {
+      if (modelsize === '30b') hwConfig = { ...hwConfig, tp: 2 };
+      else if (modelsize === '14b') hwConfig = { ...hwConfig, tp: 1 };
+    }
     if (!hwConfig) {
       return `# Error: Unknown hardware platform: ${hardware}`;
     }

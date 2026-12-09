@@ -90,10 +90,6 @@ export const Qwen3CoderNextDeployment = () => {
       cmd += ` \\\n  --tp ${quantConfig.tp}`;
     }
 
-    if (hardware === 'arc_b' && quantization === 'bf16') {
-      cmd += ` \\\n  --mem-fraction-static 0.92 \\\n  --max-running-requests 4`;
-    }
-
     // Apply commandRule from all options
     Object.entries(options).forEach(([key, option]) => {
       if (option.condition && !option.condition(values)) {

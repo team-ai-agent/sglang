@@ -91,12 +91,12 @@ export const Qwen36Deployment = () => {
       getDynamicItems: (values) => {
         const isXeon = values.hardware === 'xeon';
         const isSpark = values.hardware === 'rtx-spark';
-        const isBmg = values.hardware === 'arc_b';
-        const noSpec = isXeon || isSpark || isBmg;
+        const isArcB = values.hardware === 'arc_b';
+        const noSpec = isXeon || isSpark || isArcB;
         return [
           { id: 'disabled', label: 'Disabled', default: noSpec },
           { id: 'enabled', label: 'Enabled', default: !noSpec, disabled: noSpec,
-            disabledReason: isXeon ? 'Speculative decoding is not supported on Xeon' : isSpark ? 'Speculative decoding is not validated on RTX Spark' : isBmg ? 'Speculative decoding is not supported on BMG' : '' },
+            disabledReason: isXeon ? 'Speculative decoding is not supported on Xeon' : isSpark ? 'Speculative decoding is not validated on RTX Spark' : isArcB ? 'Speculative decoding is not enabled for this BMG recipe' : '' },
         ];
       },
       commandRule: (value, values) => {
@@ -235,15 +235,23 @@ export const Qwen36Deployment = () => {
 
     if (hardware === 'arc_b') {
       if (modelSize === '27b' && quantization === 'bf16' && speculative === 'disabled') {
-        return 'sglang serve --model-path Qwen/Qwen3.6-27B \\\n  --device xpu --attention-backend intel_xpu \\\n  --tp 4 --linear-attn-backend intel_xpu --reasoning-parser qwen3 \\\n  --context-length 16384 --mem-fraction-static 0.8 --max-running-requests 4';
+        let cmd = 'sglang serve --model-path Qwen/Qwen3.6-27B';
+        cmd += ` \\\n  --device xpu --attention-backend intel_xpu`;
+        cmd += ` \\\n  --tp 4 --linear-attn-backend intel_xpu --reasoning-parser qwen3`;
+        cmd += ` \\\n  --context-length 16384 --mem-fraction-static 0.8 --max-running-requests 4`;
+        return cmd;
       }
       if (modelSize !== '35b-a3b' || !['bf16', 'fp8'].includes(quantization) || speculative !== 'disabled') {
         return '# Select BMG 35B-A3B BF16/FP8 or 27B BF16 without speculative decoding';
       }
-      if (quantization === 'fp8') {
-        return 'sglang serve --model-path Qwen/Qwen3.6-35B-A3B-FP8 \\\n  --device xpu --attention-backend intel_xpu \\\n  --tp 4 --linear-attn-backend intel_xpu \\\n  --context-length 16384 --mem-fraction-static 0.8 --max-running-requests 4';
-      }
-      return 'sglang serve --model-path Qwen/Qwen3.6-35B-A3B \\\n  --device xpu --attention-backend intel_xpu \\\n  --tp 4 --linear-attn-backend intel_xpu \\\n  --context-length 16384 --mem-fraction-static 0.8 --max-running-requests 4';
+      const modelName = quantization === 'fp8'
+        ? 'Qwen/Qwen3.6-35B-A3B-FP8'
+        : 'Qwen/Qwen3.6-35B-A3B';
+      let cmd = `sglang serve --model-path ${modelName}`;
+      cmd += ` \\\n  --device xpu --attention-backend intel_xpu`;
+      cmd += ` \\\n  --tp 4 --linear-attn-backend intel_xpu`;
+      cmd += ` \\\n  --context-length 16384 --mem-fraction-static 0.8 --max-running-requests 4`;
+      return cmd;
     }
 
     // Atlas 800I A3 (Ascend NPU): PD-mixed single-node serving. Follows the

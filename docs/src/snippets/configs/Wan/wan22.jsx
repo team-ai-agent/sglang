@@ -61,8 +61,6 @@ export const config = (() => {
       gpus,
       topology: { tp_size: tp, ulysses_degree: sp, ring_degree: 1 },
       env: bmg ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=xpu"] : xeon ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu"] : [],
-      errors: bmg && (s.variant !== "ti2v-5b" || s.lora !== "none")
-        ? ["BMG covers only TI2V 5B text-to-video without LoRA."] : [],
       warnings: ascend ? ["Ascend recipes count NPU chips; one A3 card has two chips."] : [],
     };
   };
@@ -195,9 +193,7 @@ export const config = (() => {
             errors,
             warnings: [
               ...(p.warnings || []),
-              s.hw === "arc_b"
-                ? "BMG scope: the default text-to-video request only; no I2V or LoRA validation."
-                : "Documented recipe; this exact server and request combination has not been HTTP-verified.",
+              "Documented recipe; this exact server and request combination has not been HTTP-verified.",
             ],
             verification: { serve: status, request: status },
           },

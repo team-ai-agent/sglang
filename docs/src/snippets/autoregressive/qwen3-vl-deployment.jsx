@@ -79,7 +79,7 @@ export const Qwen3VLDeployment = () => {
       mi325x: { tp: 1, ep: 0, bf16: true, fp8: true },
       mi355x: { tp: 1, ep: 0, bf16: true, fp8: true },
       xeon: { tp: 3, ep: 0, bf16: true, fp8: true },
-      arc_b: { tp: 4, fp8Tp: 2, ep: 0, bf16: true, fp8: true }
+      arc_b: { tp: 4, ep: 0, bf16: true, fp8: true }
     },
     '32b': {
       baseName: '32B',
@@ -282,8 +282,8 @@ export const Qwen3VLDeployment = () => {
     const modelName = `Qwen/Qwen3-VL-${config.baseName}${thinkingSuffix}${quantSuffix}`;
     const isArcB = hardware === 'arc_b';
     const resolvedTp =
-      quantization === 'fp8' && hwConfig.fp8Tp !== undefined
-        ? hwConfig.fp8Tp
+      isArcB && modelsize === '30b' && quantization === 'fp8'
+        ? 2
         : hwConfig.tp;
 
     let cmd = 'python -m sglang.launch_server \\\n';

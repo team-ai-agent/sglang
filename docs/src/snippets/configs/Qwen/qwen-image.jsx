@@ -13,7 +13,11 @@ export const config = (() => {
       flags,
       gpus: s.hw === "a3" || s.hw === "arc_b" ? 2 : 1,
       topology: { tp_size: s.hw === "arc_b" ? 2 : 1, ulysses_degree: s.hw === "a3" ? 2 : 1, ring_degree: 1 },
-      env: s.hw === "xeon" ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu"] : [],
+      env: s.hw === "arc_b"
+        ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=xpu"]
+        : s.hw === "xeon"
+          ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu"]
+          : [],
       warnings: s.precision === "nvfp4" ? ["NVFP4 is approximate; evaluate image quality against BF16."] : [],
     };
   };

@@ -34,7 +34,7 @@ export const Qwen3CoderDeployment = () => {
         return [
           { id: 'bf16', label: 'BF16', default: true },
           { id: 'fp8', label: 'FP8', default: false, disabled: false, disabledReason: '' },
-          { id: 'nvfp4', label: 'NVFP4', default: false, disabled: isXeon || isArcB, disabledReason: isXeon ? 'FP4 is not supported on Xeon' : isArcB ? 'FP4 is not supported on BMG' : '' }
+          { id: 'nvfp4', label: 'NVFP4', default: false, disabled: isXeon || isArcB, disabledReason: isXeon ? 'FP4 is not supported on Xeon' : '' }
         ];
       }
     },
@@ -65,7 +65,7 @@ export const Qwen3CoderDeployment = () => {
       mi325x: { tp: 1 },
       mi355x: { tp: 1 },
       xeon: { tp: 3 },
-      arc_b: { tp: 4, fp8Tp: 2 }
+      arc_b: { tp: 4 }
     }
   };
 
@@ -118,9 +118,7 @@ export const Qwen3CoderDeployment = () => {
     }
 
     // TP setting
-    const tp = isArcB && quantization === 'fp8' && hwConfig.fp8Tp !== undefined
-      ? hwConfig.fp8Tp
-      : hwConfig.tp;
+    const tp = isArcB && quantization === 'fp8' ? 2 : hwConfig.tp;
     cmd += ` \\\n  --tp ${tp}`;
 
     // EP settings

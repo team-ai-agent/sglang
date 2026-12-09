@@ -95,7 +95,7 @@ export const Qwen3NextDeployment = () => {
       mi355x: { tp: 2, ep: 0, bf16: true, fp8: true },
       a3: { tp: 2, ep: 0, w8a8: true },
       xeon: { tp: 3, ep: 0, bf16: true, fp8: true },
-      arc_b: { tp: 8, fp8Tp: 4, ep: 0, bf16: true, fp8: true }
+      arc_b: { tp: 8, ep: 0, bf16: true, fp8: true }
     }
   };
 
@@ -219,7 +219,7 @@ export const Qwen3NextDeployment = () => {
       cmd += ` \\\n  --device xpu \\\n  --attention-backend intel_xpu \\\n  --linear-attn-backend intel_xpu`;
     }
 
-    const tpSize = hardware === 'arc_b' && quantization === 'fp8' ? hwConfig.fp8Tp : hwConfig.tp;
+    const tpSize = hardware === 'arc_b' && quantization === 'fp8' ? 4 : hwConfig.tp;
     if (tpSize > 1) {
       cmd += ` \\\n  --tp ${tpSize}`;
     }
@@ -231,14 +231,6 @@ export const Qwen3NextDeployment = () => {
 
     if (ep > 0) {
       cmd += ` \\\n  --ep ${ep}`;
-    }
-
-    if (hardware === 'arc_b') {
-      if (quantization === 'fp8') {
-        cmd += ` \\\n  --mem-fraction-static 0.9 \\\n  --max-running-requests 8`;
-      } else {
-        cmd += ` \\\n  --mem-fraction-static 0.92 \\\n  --max-running-requests 4`;
-      }
     }
 
     for (const [key, option] of Object.entries(options)) {

@@ -49,8 +49,6 @@ export const config = (() => {
       gpus,
       topology: { tp_size: tp, ulysses_degree: sp, ring_degree: 1 },
       env: bmg ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=xpu"] : xeon ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu"] : [],
-      errors: bmg && (s.variant !== "t2v-1_3b" || s.lora !== "none")
-        ? ["BMG covers only T2V 1.3B without LoRA."] : [],
       warnings: ascend ? ["Ascend recipes count NPU chips; one A3 card has two chips."] : [],
     };
   };
