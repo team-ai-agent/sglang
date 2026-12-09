@@ -83,7 +83,7 @@ export const config = {
           disabled: (sel) => sel.hw === "xeon" || sel.hw === "arc_b" ||
             (sel.hw === "rtx5090" && !String(sel.quant).startsWith("nvfp4")),
           disableReason: (sel) => sel.hw === "xeon" || sel.hw === "arc_b"
-            ? "Speculative decoding is not supported on this hardware"
+            ? "Xeon and BMG only support no speculative decoding"
             : "On the 32GB RTX 5090 the MTP head only fits on top of the NVFP4 weights",
           // EAGLE and DSPARK need opposite mem-fraction corrections on the
           // 5090 (EAGLE starves the state pool at boot and wants it UP;
@@ -141,7 +141,7 @@ export const config = {
           disabled: (sel) => sel.hw === "xeon" || sel.hw === "arc_b" ||
             (sel.hw === "rtx5090" && !String(sel.quant).startsWith("nvfp4")),
           disableReason: (sel) => sel.hw === "xeon" || sel.hw === "arc_b"
-            ? "Speculative decoding is not supported on this hardware"
+            ? "Xeon and BMG only support no speculative decoding"
             : "On the 32GB RTX 5090 the DSpark draft model only fits on top of the NVFP4 weights",
           stripPrefixes: (sel) =>
             sel.hw === "rtx5090"
@@ -201,7 +201,7 @@ export const config = {
           disabled: (sel) => sel.hw === "xeon" || sel.hw === "arc_b" ||
             (sel.hw === "rtx5090" && !String(sel.quant).startsWith("nvfp4")),
           disableReason: (sel) => sel.hw === "xeon" || sel.hw === "arc_b"
-            ? "Speculative decoding is not supported on this hardware"
+            ? "Xeon and BMG only support no speculative decoding"
             : "On the 32GB RTX 5090 the DFlash2 draft model only fits on top of the NVFP4 weights",
           // fp32 needs the balanced ratio overridden, so that family is
           // stripped as well and re-emitted below.
@@ -262,11 +262,11 @@ export const config = {
       options: [
         { id: "low-latency", label: "Low-Latency",
           disabled: (sel) => sel.hw === "xeon" || sel.hw === "arc_b",
-          disableReason: "GDN radix-cache serving strategy is not supported on this hardware",
+          disableReason: "Xeon and BMG do not support the GDN radix-cache serving strategy",
           flags: ["--mamba-radix-cache-strategy extra_buffer"] },
         { id: "high-throughput", label: "High-Throughput",
           disabled: (sel) => sel.hw === "xeon" || sel.hw === "arc_b",
-          disableReason: "GDN radix-cache serving strategy is not supported on this hardware",
+          disableReason: "Xeon and BMG do not support the GDN radix-cache serving strategy",
           flags: ["--mamba-radix-cache-strategy extra_buffer_lazy"] },
       ],
     },
@@ -320,7 +320,7 @@ export const config = {
               ? sel.spec === "dflash" || sel.spec === "dspark"
               : sel.spec === "dflash" && sel.tier === "low-latency")),
           disableReason: (sel) => sel.hw === "xeon" || sel.hw === "arc_b"
-            ? "Mamba SSM dtype selection is not supported on this hardware"
+            ? "Xeon and BMG do not support selecting the Mamba SSM dtype"
             : "On the 32GB RTX 5090 this combination has no fp32 GDN state pool that " +
               "also leaves room for prefill graph capture — use bfloat16",
           flags: ["--mamba-ssm-dtype float32"],
@@ -330,7 +330,7 @@ export const config = {
           disabled: (sel) => sel.hw === "xeon" || sel.hw === "arc_b" ||
             (sel.hw === "rtx5090" && !String(sel.quant).startsWith("nvfp4")),
           disableReason: (sel) => sel.hw === "xeon" || sel.hw === "arc_b"
-            ? "Mamba SSM dtype selection is not supported on this hardware"
+            ? "Xeon and BMG do not support selecting the Mamba SSM dtype"
             : "On the 32GB RTX 5090 the bf16 GDN state pool is only a live choice for NVFP4; " +
               "the BF16 and FP8 checkpoints have no serviceable cell on this card",
           flags: ["--mamba-ssm-dtype bfloat16"],

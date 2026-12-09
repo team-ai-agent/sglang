@@ -45,7 +45,7 @@ export const config = {
         {
           id: "eagle", label: "EAGLE",
           disabled: (sel) => sel.hw === "arc_b",
-          disableReason: "Speculative decoding is not supported on this hardware",
+          disableReason: "BMG only supports no speculative decoding",
           // EAGLE and DSPARK need opposite mem-fraction corrections on the
           // 32GB RTX 5090, so each option strips the cell's value and re-pins
           // its own.
@@ -72,7 +72,7 @@ export const config = {
         {
           id: "dspark", label: "DSPARK",
           disabled: (sel) => sel.hw === "arc_b",
-          disableReason: "Speculative decoding is not supported on this hardware",
+          disableReason: "BMG only supports no speculative decoding",
           // The draft model is trained on Qwen3.8-27B; on DaisyRose-27B it is
           // accepted for 3.4-3.5 tokens per step.
           stripPrefixes: (sel) =>
@@ -116,11 +116,11 @@ export const config = {
       options: [
         { id: "low-latency", label: "Low-Latency",
           disabled: (sel) => sel.hw === "arc_b",
-          disableReason: "GDN radix-cache serving strategy is not supported on this hardware",
+          disableReason: "BMG does not support the GDN radix-cache serving strategy",
           flags: ["--mamba-radix-cache-strategy extra_buffer"] },
         { id: "high-throughput", label: "High-Throughput",
           disabled: (sel) => sel.hw === "arc_b",
-          disableReason: "GDN radix-cache serving strategy is not supported on this hardware",
+          disableReason: "BMG does not support the GDN radix-cache serving strategy",
           flags: ["--mamba-radix-cache-strategy extra_buffer_lazy"] },
       ],
     },
@@ -131,11 +131,11 @@ export const config = {
       options: [
         { id: "float32",  label: "float32",
           disabled: (sel) => sel.hw === "arc_b",
-          disableReason: "Mamba SSM dtype selection is not supported on this hardware",
+          disableReason: "BMG does not support selecting the Mamba SSM dtype",
           flags: ["--mamba-ssm-dtype float32"] },
         { id: "bfloat16", label: "bfloat16",
           disabled: (sel) => sel.hw === "arc_b",
-          disableReason: "Mamba SSM dtype selection is not supported on this hardware",
+          disableReason: "BMG does not support selecting the Mamba SSM dtype",
           flags: ["--mamba-ssm-dtype bfloat16"] },
       ],
     },
