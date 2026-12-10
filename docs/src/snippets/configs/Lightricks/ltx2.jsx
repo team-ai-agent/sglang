@@ -1,23 +1,6 @@
 export const config = (() => {
   const modelOf = (s) => "Lightricks/" + (s.model === "ltx2" ? "LTX-2" : "LTX-2.3");
   const plan = (s) => {
-    if (s.hw === "arc_b") {
-      return {
-        flags: [
-          "--model-path " + modelOf(s),
-          "--pipeline-class-name LTX2Pipeline",
-          "--num-gpus 4",
-          "--tp-size 4",
-          "--dit-layerwise-offload true",
-          "--text-encoder-cpu-offload true",
-          "--port {{PORT}}",
-        ],
-        gpus: 4,
-        topology: { tp_size: 4, ulysses_degree: 1, ring_degree: 1 },
-        env: ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=xpu"],
-        errors: [],
-      };
-    }
     const gpus = s.hw === "xeon" ? 1 : Number(s.gpus_per_node);
     const tp = gpus === 4 ? 2 : 1;
     const flags = [
@@ -59,11 +42,10 @@ export const config = (() => {
   };
   const config = {
     modelName: "LTX-2 / LTX-2.3",
-    supportedHardware: ["h200", "cuda", "xeon", "arc_b"],
+    supportedHardware: ["h200", "cuda", "xeon"],
     hardware: [
       { id: "cuda", label: "NVIDIA CUDA", vram: "", vendor: "nvidia" },
-      { id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" },
-      { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
+      { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
     ],
     groupHardware: false,
     matchDims: [],
@@ -74,7 +56,7 @@ export const config = (() => {
         scope: "base",
         default: "ltx23",
         options: [
-          { id: "ltx23", label: "LTX-2.3", showWhen: (s) => s.hw !== "arc_b" },
+          { id: "ltx23", label: "LTX-2.3" },
           { id: "ltx2", label: "LTX-2" },
         ],
       },
@@ -84,8 +66,8 @@ export const config = (() => {
         scope: "serve",
         default: "two-stage",
         options: [
-          { id: "two-stage", label: "Two stage", showWhen: (s) => s.hw !== "arc_b" },
-          { id: "two-stage-hq", label: "Two stage HQ", showWhen: (s) => s.model === "ltx23" && s.hw !== "arc_b" },
+          { id: "two-stage", label: "Two stage" },
+          { id: "two-stage-hq", label: "Two stage HQ", showWhen: (s) => s.model === "ltx23" },
           { id: "one-stage", label: "One stage" },
         ],
       },
@@ -126,14 +108,8 @@ export const config = (() => {
           nodes: { min: 1, max: 1 },
           gpus_per_node: { min: 1, max: 4, disabledWhen: (s) => s.hw === "xeon", disabledValue: 1 },
         },
-        verifiedRecipes: ["h200", "cuda", "xeon", "arc_b"].map((hw) => {
-          const s = {
-            ...defaults,
-            hw,
-            model: hw === "arc_b" ? "ltx2" : defaults.model,
-            pipeline: hw === "arc_b" ? "one-stage" : defaults.pipeline,
-            device: hw === "h200" ? "resident" : "original",
-          };
+        verifiedRecipes: ["h200", "cuda", "xeon"].map((hw) => {
+          const s = { ...defaults, hw, device: hw === "h200" ? "resident" : "original" };
           const p = plan(s);
           return {
             ...s,
