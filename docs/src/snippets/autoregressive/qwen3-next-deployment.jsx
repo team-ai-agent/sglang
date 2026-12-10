@@ -12,7 +12,8 @@ export const Qwen3NextDeployment = () => {
         { id: 'mi325x', label: 'MI325X', default: false },
         { id: 'mi355x', label: 'MI355X', default: false },
         { id: 'a3', label: 'A3', default: false },
-        { id: 'xeon', label: 'Xeon', default: false }
+        { id: 'xeon', label: 'Xeon', default: false },
+        { id: 'arc_b', label: 'BMG', default: false }
       ]
     },
     modelsize: {
@@ -60,7 +61,7 @@ export const Qwen3NextDeployment = () => {
     speculative: {
       name: 'speculative',
       title: 'Speculative Decoding',
-      condition: (values) => values.hardware !== 'xeon' && values.hardware !== 'a3',
+      condition: (values) => values.hardware !== 'xeon' && values.hardware !== 'a3' && values.hardware !== 'arc_b',
       items: [
         { id: 'disabled', label: 'Disabled', default: true },
         { id: 'enabled', label: 'Enabled', default: false }
@@ -72,7 +73,7 @@ export const Qwen3NextDeployment = () => {
     mambaCache: {
       name: 'mambaCache',
       title: 'Mamba Radix Cache',
-      condition: (values) => values.hardware !== 'xeon' && values.hardware !== 'a3',
+      condition: (values) => values.hardware !== 'xeon' && values.hardware !== 'a3' && values.hardware !== 'arc_b',
       items: [
         { id: 'v1', label: 'V1', default: true },
         { id: 'v2', label: 'V2', default: false }
@@ -93,7 +94,8 @@ export const Qwen3NextDeployment = () => {
       mi325x: { tp: 2, ep: 0, bf16: true, fp8: true },
       mi355x: { tp: 2, ep: 0, bf16: true, fp8: true },
       a3: { tp: 2, ep: 0, w8a8: true },
-      xeon: { tp: 3, ep: 0, bf16: true, fp8: true }
+      xeon: { tp: 3, ep: 0, bf16: true, fp8: true },
+      arc_b: { tp: 8, ep: 0, bf16: true, fp8: true }
     }
   };
 
@@ -213,12 +215,17 @@ export const Qwen3NextDeployment = () => {
       cmd += ` \\\n  --device cpu \\\n  --disable-overlap-schedule`;
     }
 
-    if (hwConfig.tp > 1) {
-      cmd += ` \\\n  --tp ${hwConfig.tp}`;
+    if (hardware === 'arc_b') {
+      cmd += ` \\\n  --device xpu \\\n  --attention-backend intel_xpu \\\n  --linear-attn-backend intel_xpu`;
+    }
+
+    const tpSize = hardware === 'arc_b' && quantization === 'fp8' ? 4 : hwConfig.tp;
+    if (tpSize > 1) {
+      cmd += ` \\\n  --tp ${tpSize}`;
     }
 
     let ep = hwConfig.ep;
-    if (quantization === 'fp8' && hwConfig.tp === 8) {
+    if (quantization === 'fp8' && tpSize === 8) {
       ep = 2;
     }
 

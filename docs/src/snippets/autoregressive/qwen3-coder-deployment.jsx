@@ -9,7 +9,8 @@ export const Qwen3CoderDeployment = () => {
         { id: 'mi355x', label: 'MI355X', default: false },
         { id: 'b200', label: 'B200', default: false },
         { id: 'gb200', label: 'GB200', default: false },
-        { id: 'xeon', label: 'Xeon', default: false }
+        { id: 'xeon', label: 'Xeon', default: false },
+        { id: 'arc_b', label: 'BMG', default: false }
       ]
     },
     modelSize: {
@@ -18,6 +19,10 @@ export const Qwen3CoderDeployment = () => {
       items: [
         { id: '480b', label: '480B', subtitle: 'MOE', default: true },
         { id: '30b', label: '30B', subtitle: 'MOE', default: false }
+      ],
+      getDynamicItems: (values) => [
+        { id: '480b', label: '480B', subtitle: 'MOE', default: true, disabled: values.hardware === 'arc_b' },
+        { id: '30b', label: '30B', subtitle: 'MOE', default: false }
       ]
     },
     quantization: {
@@ -25,10 +30,11 @@ export const Qwen3CoderDeployment = () => {
       title: 'Quantization',
       getDynamicItems: (values) => {
         const isXeon = values.hardware === 'xeon';
+        const isArcB = values.hardware === 'arc_b';
         return [
           { id: 'bf16', label: 'BF16', default: true },
           { id: 'fp8', label: 'FP8', default: false, disabled: false, disabledReason: '' },
-          { id: 'nvfp4', label: 'NVFP4', default: false, disabled: isXeon, disabledReason: isXeon ? 'FP4 is not supported on Xeon' : '' }
+          { id: 'nvfp4', label: 'NVFP4', default: false, disabled: isXeon || isArcB, disabledReason: isXeon ? 'FP4 is not supported on Xeon' : '' }
         ];
       }
     },
@@ -58,7 +64,8 @@ export const Qwen3CoderDeployment = () => {
       mi300x: { tp: 1 },
       mi325x: { tp: 1 },
       mi355x: { tp: 1 },
-      xeon: { tp: 3 }
+      xeon: { tp: 3 },
+      arc_b: { tp: 4 }
     }
   };
 
@@ -67,6 +74,7 @@ export const Qwen3CoderDeployment = () => {
 
     const isNvidia = hardware === 'b200' || hardware === 'gb200';
     const isXeon = hardware === 'xeon';
+    const isArcB = hardware === 'arc_b';
 
     const modelConfig = modelConfigs[modelSize];
     const hwConfig = modelConfig[hardware];
@@ -95,7 +103,7 @@ export const Qwen3CoderDeployment = () => {
     }
 
     let cmd = '';
-    if (!isNvidia && !isXeon) {
+    if (!isNvidia && !isXeon && !isArcB) {
       cmd += 'SGLANG_USE_AITER=0 ';
     }
     cmd += 'python -m sglang.launch_server \\\n';
@@ -105,14 +113,19 @@ export const Qwen3CoderDeployment = () => {
       cmd += ` \\\n  --device cpu \\\n  --disable-overlap-schedule`;
     }
 
+    if (isArcB) {
+      cmd += ` \\\n  --device xpu \\\n  --attention-backend intel_xpu`;
+    }
+
     // TP setting
-    cmd += ` \\\n  --tp ${hwConfig.tp}`;
+    const tp = isArcB && quantization === 'fp8' ? 2 : hwConfig.tp;
+    cmd += ` \\\n  --tp ${tp}`;
 
     // EP settings
     const ep = hwConfig.ep || (quantization === 'nvfp4' ? 1 : null);
     if (ep) {
       cmd += ` \\\n  --ep ${ep}`;
-    } else if (modelSize === '480b' && quantization === 'fp8' && !isXeon) {
+    } else if (modelSize === '480b' && quantization === 'fp8' && !isXeon && !isArcB) {
       // FP8 requires EP=2 for 480B model due to MoE dimension alignment
       // moe_intermediate_size=2560, with tp=8 ep=1: 2560/8=320, 320%128!=0
       // with tp=8 ep=2: 2560/4=640, 640%128=0
@@ -138,7 +151,7 @@ export const Qwen3CoderDeployment = () => {
     });
 
     // AMD-specific flags
-    if (!isNvidia && !isXeon) {
+    if (!isNvidia && !isXeon && !isArcB) {
       // Context length verified on MI300X/MI325X/MI355X
       cmd += ` \\\n  --context-length 8192`;
 
@@ -212,7 +225,16 @@ export const Qwen3CoderDeployment = () => {
   }, []);
 
   const handleRadioChange = (optionName, value) => {
-    setValues((prev) => ({ ...prev, [optionName]: value }));
+    setValues((prev) => {
+      const next = { ...prev, [optionName]: value };
+      if (optionName === 'hardware' && value === 'arc_b') {
+        next.modelSize = '30b';
+        if (next.quantization === 'nvfp4') {
+          next.quantization = 'bf16';
+        }
+      }
+      return next;
+    });
   };
 
   const handleCheckboxChange = (optionName, itemId, isChecked) => {
