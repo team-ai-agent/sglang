@@ -281,7 +281,7 @@ export const Qwen3VLDeployment = () => {
     const thinkingSuffix = thinking === 'thinking' ? '-Thinking' : '-Instruct';
     const modelName = `Qwen/Qwen3-VL-${config.baseName}${thinkingSuffix}${quantSuffix}`;
     const isArcB = hardware === 'arc_b';
-    const resolvedTp =
+    const tpSize =
       isArcB && modelsize === '30b' && quantization === 'fp8'
         ? 2
         : hwConfig.tp;
@@ -294,12 +294,12 @@ export const Qwen3VLDeployment = () => {
       cmd += ` \\\n  --device xpu \\\n  --attention-backend intel_xpu`;
     }
 
-    if (resolvedTp > 1) {
-      cmd += ` \\\n  --tp ${resolvedTp}`;
+    if (tpSize > 1) {
+      cmd += ` \\\n  --tp ${tpSize}`;
     }
 
     let ep = hwConfig.ep;
-    if (quantization === 'fp8' && resolvedTp === 8) {
+    if (quantization === 'fp8' && tpSize === 8) {
       ep = 2;
     }
 

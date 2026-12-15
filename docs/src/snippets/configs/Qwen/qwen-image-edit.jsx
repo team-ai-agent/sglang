@@ -30,7 +30,7 @@ export const config = (() => {
     modelName: "Qwen-Image-Edit",
     supportedHardware: ["b200", "b300", "h200", "h100", "mi300x", "mi325x", "mi355x", "xeon", "arc_b"],
     hardware: [
-      { id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" },
+      { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
       { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
     ],
     groupHardware: false,

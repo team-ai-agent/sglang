@@ -217,19 +217,6 @@ export const Qwen3Deployment = () => {
       delete options.reasoningParser;
     }
 
-    if (values.hardware === 'arc_b' &&
-        ((values.quantization === 'fp8' && values.modelsize === '32b') ||
-         (values.quantization === 'bf16' && values.modelsize === '14b'))) {
-      for (const name of ['reasoningParser', 'toolcall']) {
-        if (options[name]) {
-          options[name] = {
-            ...options[name],
-            items: options[name].items.map(item => ({ ...item, disabled: item.id !== 'disabled' }))
-          };
-        }
-      }
-    }
-
     return options;
   };
 
@@ -318,13 +305,6 @@ export const Qwen3Deployment = () => {
         newValues.reasoningParser = 'disabled';
       }
 
-      if (newValues.hardware === 'arc_b' &&
-          ((newValues.modelsize === '14b' && newValues.quantization === 'bf16') ||
-           (newValues.modelsize === '32b' && newValues.quantization === 'fp8'))) {
-        newValues.reasoningParser = 'disabled';
-        newValues.toolcall = 'disabled';
-      }
-
       return newValues;
     });
   };
@@ -334,18 +314,6 @@ export const Qwen3Deployment = () => {
     const { hardware, modelsize, quantization, category, reasoningParser, toolcall } = values;
     if (hardware === 'arc_b' && quantization === 'fp8' && !modelConfigs[modelsize]?.arc_b?.fp8) {
       return '# Select the validated BMG 32B FP8 configuration or a listed single-GPU FP8 model';
-    }
-    if (hardware === 'arc_b' && modelsize === '14b' && quantization === 'bf16') {
-      if (quantization !== 'bf16' || category !== 'base' || reasoningParser !== 'disabled' || toolcall !== 'disabled') {
-        return '# Select the validated BMG 14B BF16 configuration';
-      }
-      return 'sglang serve --model Qwen/Qwen3-14B \\\n  --device xpu --attention-backend intel_xpu --tp 4 \\\n  --context-length 16384 --mem-fraction-static 0.8 --max-running-requests 4';
-    }
-    if (hardware === 'arc_b' && modelsize === '32b' && quantization === 'fp8') {
-      if (modelsize !== '32b' || category !== 'base' || reasoningParser !== 'disabled' || toolcall !== 'disabled') {
-        return '# Select the validated BMG 32B FP8 configuration';
-      }
-      return 'sglang serve --model Qwen/Qwen3-32B-FP8 \\\n  --device xpu --attention-backend intel_xpu --tp 4 \\\n  --context-length 16384 --mem-fraction-static 0.8 --max-running-requests 4';
     }
     const effectiveQuantization = quantization;
 
@@ -422,8 +390,13 @@ export const Qwen3Deployment = () => {
     }
 
     if (hardware === 'arc_b') {
-      cmd += ' \\\n  --attention-backend intel_xpu \\\n  --page-size 64';
-      cmd += ' \\\n  --cuda-graph-backend-decode full \\\n  --cuda-graph-backend-prefill breakable';
+      cmd += ' \\\n  --attention-backend intel_xpu';
+      if (hwConfig.tp === 4) {
+        cmd += ' \\\n  --context-length 16384 \\\n  --mem-fraction-static 0.8 \\\n  --max-running-requests 4';
+      } else {
+        cmd += ' \\\n  --page-size 64';
+        cmd += ' \\\n  --cuda-graph-backend-decode full \\\n  --cuda-graph-backend-prefill breakable';
+      }
     }
 
     return cmd;
