@@ -24,7 +24,7 @@ export const Qwen3Deployment = () => {
       mi325x: { tp: 1, ep: 0, bf16: true, fp8: true },
       mi355x: { tp: 1, ep: 0, bf16: true, fp8: true },
       xeon:   { tp: 3, ep: 0, bf16: true, fp8: true },
-      arc_b:  { tp: 4, ep: 0, bf16: true, fp8: false },
+      arc_b:  { tp: 4, ep: 0, bf16: true, fp8: true },
     },
     '32b': {
       baseName: '32B',
@@ -37,7 +37,7 @@ export const Qwen3Deployment = () => {
       mi325x: { tp: 1, ep: 0, bf16: true, fp8: true },
       mi355x: { tp: 1, ep: 0, bf16: true, fp8: true },
       xeon:   { tp: 6, ep: 0, bf16: true, fp8: true },
-      arc_b:  { tp: 4, ep: 0, bf16: true, fp8: false }
+      arc_b:  { tp: 4, ep: 0, bf16: true, fp8: true }
     },
     '14b': {
       baseName: '14B',
@@ -50,7 +50,7 @@ export const Qwen3Deployment = () => {
       mi325x: { tp: 1, ep: 0, bf16: true, fp8: true },
       mi355x: { tp: 1, ep: 0, bf16: true, fp8: true },
       xeon: { tp: 3, ep: 0, bf16: true, fp8: true },
-      arc_b: { tp: 1, ep: 0, bf16: false, fp8: true }
+      arc_b: { tp: 4, ep: 0, bf16: true, fp8: true }
     },
     '8b': {
       baseName: '8B',
@@ -62,7 +62,8 @@ export const Qwen3Deployment = () => {
       mi300x: { tp: 1, ep: 0, bf16: true, fp8: true },
       mi325x: { tp: 1, ep: 0, bf16: true, fp8: true },
       mi355x: { tp: 1, ep: 0, bf16: true, fp8: true },
-      xeon: { tp: 3, ep: 0, bf16: true, fp8: true }
+      xeon: { tp: 3, ep: 0, bf16: true, fp8: true },
+      arc_b: { tp: 1, ep: 0, bf16: true, fp8: true }
     },
     '4b': {
       baseName: '4B',
@@ -196,12 +197,17 @@ export const Qwen3Deployment = () => {
     }
 
     // If model doesn't have thinking variants, disable non-base category options
+    const allowArcBThinking = values.hardware === 'arc_b' && values.modelsize === '30b';
+    const allowArcBInstruct = values.hardware === 'arc_b' && values.modelsize === '30b' && values.quantization === 'fp8';
     if (values.hardware === 'arc_b' || (currentModelConfig && !currentModelConfig.hasThinkingVariants)) {
       options.category = {
         ...baseOptions.category,
         items: baseOptions.category.items.map(item => ({
           ...item,
-          disabled: item.id !== 'base'
+          disabled:
+            item.id !== 'base' &&
+            !(allowArcBThinking && item.id === 'thinking') &&
+            !(allowArcBInstruct && item.id === 'instruct')
         }))
       };
     }
@@ -244,8 +250,24 @@ export const Qwen3Deployment = () => {
 
   const handleRadioChange = (optionName, value) => {
     setValues(prev => {
+      if (prev.hardware === 'arc_b') {
+        if (optionName === 'modelsize' && !modelConfigs[value]?.arc_b) return prev;
+        if (optionName === 'quantization' && !modelConfigs[prev.modelsize].arc_b[value]) return prev;
+        if (((prev.quantization === 'fp8' && prev.modelsize === '32b') ||
+             (prev.quantization === 'bf16' && prev.modelsize === '14b')) &&
+            ((['reasoningParser', 'toolcall'].includes(optionName) && value !== 'disabled') ||
+             (optionName === 'category' && value !== 'base'))) return prev;
+      }
       const newValues = { ...prev, [optionName]: value };
 
+      if (prev.hardware === 'arc_b' && optionName === 'quantization' && value === 'bf16' && prev.modelsize === '30b' && prev.category === 'instruct') {
+        newValues.category = 'base';
+      }
+      if (prev.hardware === 'arc_b' && optionName === 'quantization' && value === 'fp8' && prev.modelsize !== '30b') {
+        newValues.category = 'base';
+        newValues.reasoningParser = 'disabled';
+        newValues.toolcall = 'disabled';
+      }
       if (optionName === 'hardware' && value === 'arc_b') {
         if (!modelConfigs[newValues.modelsize].arc_b) {
           newValues.modelsize = '32b';
@@ -264,7 +286,7 @@ export const Qwen3Deployment = () => {
         }
       }
 
-      if (newValues.hardware === 'arc_b' && ['14b', '4b', '1.7b', '0.6b'].includes(newValues.modelsize)) {
+      if (newValues.hardware === 'arc_b' && ['14b', '8b', '4b', '1.7b', '0.6b'].includes(newValues.modelsize)) {
         newValues.category = 'base';
       }
 
@@ -290,8 +312,10 @@ export const Qwen3Deployment = () => {
   // Generate command
   const generateCommand = () => {
     const { hardware, modelsize, quantization, category, reasoningParser, toolcall } = values;
-    const isArcBNewModel = hardware === 'arc_b' && ['14b', '4b', '1.7b', '0.6b'].includes(modelsize);
-    const effectiveQuantization = hardware === 'arc_b' && !isArcBNewModel ? 'bf16' : quantization;
+    if (hardware === 'arc_b' && quantization === 'fp8' && !modelConfigs[modelsize]?.arc_b?.fp8) {
+      return '# Select the validated BMG 32B FP8 configuration or a listed single-GPU FP8 model';
+    }
+    const effectiveQuantization = quantization;
 
     // Special error handling
     const commandKey = `${hardware}-${modelsize}-${effectiveQuantization}-${category}`;
@@ -304,7 +328,11 @@ export const Qwen3Deployment = () => {
       return `# Error: Unknown model size: ${modelsize}`;
     }
 
-    const hwConfig = config[hardware];
+    let hwConfig = config[hardware];
+    if (hardware === 'arc_b' && quantization === 'fp8') {
+      if (modelsize === '30b') hwConfig = { ...hwConfig, tp: 2 };
+      else if (modelsize === '14b') hwConfig = { ...hwConfig, tp: 1 };
+    }
     if (!hwConfig) {
       return `# Error: Unknown hardware platform: ${hardware}`;
     }
@@ -362,8 +390,13 @@ export const Qwen3Deployment = () => {
     }
 
     if (hardware === 'arc_b') {
-      cmd += ' \\\n  --attention-backend intel_xpu \\\n  --page-size 64';
-      cmd += ' \\\n  --cuda-graph-backend-decode full \\\n  --cuda-graph-backend-prefill breakable';
+      cmd += ' \\\n  --attention-backend intel_xpu';
+      if (hwConfig.tp === 4) {
+        cmd += ' \\\n  --context-length 16384 \\\n  --mem-fraction-static 0.8 \\\n  --max-running-requests 4';
+      } else {
+        cmd += ' \\\n  --page-size 64';
+        cmd += ' \\\n  --cuda-graph-backend-decode full \\\n  --cuda-graph-backend-prefill breakable';
+      }
     }
 
     return cmd;
