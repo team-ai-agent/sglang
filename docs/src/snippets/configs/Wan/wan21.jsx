@@ -26,6 +26,7 @@ export const config = (() => {
     } else if (xeon) {
       tp = 4;
       flags.push("--tp-size 4");
+      if (!small) flags.push("--vae-config.use-parallel-decode false");
     } else {
       flags.push("--dit-layerwise-offload true");
       if (fast) {
@@ -44,7 +45,11 @@ export const config = (() => {
       gpus,
       topology: { tp_size: tp, ulysses_degree: sp, ring_degree: 1 },
       env: xeon ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu"] : [],
-      warnings: ascend ? ["Ascend recipes count NPU chips; one A3 card has two chips."] : [],
+      warnings: ascend ? ["Ascend recipes count NPU chips; one A3 card has two chips."]
+        : xeon && !small ? [
+          "Xeon 14B requests use a small smoke-test workload, not the production-quality model defaults. Full-size videos can take hours.",
+          "Parallel VAE decode is disabled on Xeon to avoid the Gloo non-contiguous halo-buffer error (SGLANGT-2262).",
+        ] : [],
     };
   };
   const defaults = {
@@ -198,6 +203,9 @@ export const config = (() => {
             {
               model: modelOf(s),
               prompt: "A quiet street at dusk",
+              ...(s.hw === "xeon" && s.variant.endsWith("14b")
+                ? { size: "832x480", num_frames: 17, num_inference_steps: 20, seed: 42 }
+                : {}),
               ...(s.variant.startsWith("i2v") ? { input_reference: "{{INPUT_IMAGE}}" } : {}),
             },
             null,

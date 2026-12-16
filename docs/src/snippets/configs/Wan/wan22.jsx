@@ -56,6 +56,13 @@ export const config = (() => {
     } else if (xeon) {
       tp = 4;
       flags.push("--tp-size 4");
+      if (!small) {
+        flags.push("--vae-config.use-parallel-decode false");
+        warnings.push(
+          "Xeon A14B requests use a small smoke-test workload, not the production-quality model defaults. Full-size videos can take hours.",
+          "Parallel VAE decode is disabled on Xeon to avoid the Gloo non-contiguous halo-buffer error (SGLANGT-2262).",
+        );
+      }
     } else if (nvidia) {
       const layout = nvidiaLayout(s.hw, requestedGpus);
       if (!layout) {
@@ -336,6 +343,9 @@ export const config = (() => {
             {
               model: modelOf(s),
               prompt: "A quiet street at dusk",
+              ...(s.hw === "xeon" && s.variant.endsWith("14b")
+                ? { size: "832x480", num_frames: 17, num_inference_steps: 20, seed: 42 }
+                : {}),
               ...(s.variant.startsWith("i2v") ? { input_reference: "{{INPUT_IMAGE}}" } : {}),
             },
             null,
