@@ -54,12 +54,18 @@ export const config = (() => {
       if (fast) flags.push("--attention-backend laser_attn");
       warnings.push("Ascend recipes count NPU chips; one A3 card has two chips.");
     } else if (xeon) {
-      tp = 4;
-      flags.push("--tp-size 4");
+      tp = small ? 4 : 1;
+      flags.push("--tp-size " + tp);
       if (!small) {
-        flags.push("--vae-config.use-parallel-decode false");
+        flags.push(
+          "--vae-config.use-parallel-decode false",
+          "--warmup-resolutions 384x224",
+          "--warmup-num-frames 9",
+          "--warmup-sampling-params '{\"quality\":\"exact\"}'",
+        );
         warnings.push(
           "Xeon A14B requests use a small smoke-test workload, not the production-quality model defaults. Full-size videos can take hours.",
+          "Use quality='exact' on Xeon: the lossless fused QKV path cannot consume AMX-packed CPU weights correctly.",
           "Parallel VAE decode is disabled on Xeon to avoid the Gloo non-contiguous halo-buffer error (SGLANGT-2262).",
         );
       }
@@ -344,7 +350,7 @@ export const config = (() => {
               model: modelOf(s),
               prompt: "A quiet street at dusk",
               ...(s.hw === "xeon" && s.variant.endsWith("14b")
-                ? { size: "832x480", num_frames: 17, num_inference_steps: 20, seed: 42 }
+                ? { size: "384x224", num_frames: 9, num_inference_steps: 20, seed: 42, quality: "exact" }
                 : {}),
               ...(s.variant.startsWith("i2v") ? { input_reference: "{{INPUT_IMAGE}}" } : {}),
             },

@@ -26,19 +26,27 @@ for (const version of ["1", "2"]) {
     for (const variant of ["t2v-14b", "i2v-14b"]) {
       const s = selection({ hw: "xeon", variant });
       const payload = body(s);
-      assert.equal(payload.size, "832x480");
-      assert.equal(payload.num_frames, 17);
+      assert.equal(payload.size, "384x224");
+      assert.equal(payload.num_frames, 9);
       assert.equal((payload.num_frames - 1) % 4, 0);
       assert.equal(payload.num_inference_steps, 20);
       assert.equal(payload.seed, 42);
+      assert.equal(payload.quality, "exact");
       assert.equal(payload.seconds, undefined);
       assert.equal(payload.input_reference, variant === "i2v-14b" ? "{{INPUT_IMAGE}}" : undefined);
       assert.equal(payload.model, models[variant]);
       assert.equal(spawnSync("bash", ["-n"], { input: config.curl(s) }).status, 0);
       const result = config.commandBuilder.resolveDeployment(s);
       assert.deepEqual(result.builder.errors, []);
-      assert.ok(result.flags.includes("--tp-size 4"));
+      assert.ok(result.flags.includes("--tp-size 1"));
+      assert.equal(result.builder.topology.tp_size, 1);
       assert.ok(result.flags.includes("--vae-config.use-parallel-decode false"));
+      assert.ok(result.flags.includes("--warmup-resolutions " + payload.size));
+      assert.ok(result.flags.includes("--warmup-num-frames " + payload.num_frames));
+      assert.ok(result.flags.includes("--warmup-sampling-params '{\"quality\":\"exact\"}'"));
+      assert.equal(spawnSync("bash", ["-n"], {
+        input: result.env.join(" ") + " sglang serve " + result.flags.join(" "),
+      }).status, 0);
       assert.deepEqual(result.env, ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu"]);
       assert.match(result.builder.warnings.join(" "), /smoke-test/);
       assert.match(result.builder.warnings.join(" "), /SGLANGT-2262/);
@@ -56,7 +64,10 @@ for (const version of ["1", "2"]) {
           prompt: "A quiet street at dusk",
           ...(option.id.startsWith("i2v") ? { input_reference: "{{INPUT_IMAGE}}" } : {}),
         });
-        assert.ok(!config.commandBuilder.resolveDeployment(s).flags.includes("--vae-config.use-parallel-decode false"));
+        const result = config.commandBuilder.resolveDeployment(s);
+        assert.ok(!result.flags.includes("--vae-config.use-parallel-decode false"));
+        assert.ok(!result.flags.some((flag) => flag.startsWith("--warmup-")));
+        if (hw === "xeon") assert.ok(result.flags.includes("--tp-size 4"));
       }
     }
   });

@@ -83,7 +83,7 @@ defaults:
 
 | Checkpoints | Size (width x height) | Frames | Denoising steps | Seed |
 | --- | --- | ---: | ---: | ---: |
-| T2V 14B / I2V 14B 720P | 832x480 | 17 | 20 | 42 |
+| T2V 14B / I2V 14B 720P | 384x224 | 9 | 20 | 42 |
 
 This is a short **smoke test**, not a production-quality video recipe. Increasing
 resolution, frames or steps increases CPU work; full-size requests can take
@@ -91,9 +91,15 @@ hours. For quality evaluation, increase the steps toward the model default and
 evaluate the resulting video. GPU requests and global model defaults are
 unchanged.
 
+The smoke test uses TP1 and matching, bounded warmup dimensions. Both warmup and
+the HTTP request use `quality="exact"`: the current lossless fused QKV path treats
+AMX-packed CPU weights as ordinary dense weights, which can produce grid-like
+noise instead of a scene. Exact quality uses the individual CPU projections;
+it does not add denoising steps or restore production-quality video settings.
+
 The Xeon 14B server command uses `--vae-config.use-parallel-decode false` as a
 workaround for the Gloo non-contiguous halo-buffer failure tracked in
-SGLANGT-2262. It keeps DiT/encoder tensor parallelism enabled and uses local VAE
+SGLANGT-2262. It uses local VAE
 decode. Disabling warmup would only hide the error, not fix request decoding.
 
 For I2V, supply an image path accessible to the server. The output aspect ratio
