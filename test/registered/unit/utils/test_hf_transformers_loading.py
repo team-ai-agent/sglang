@@ -17,7 +17,17 @@ from PIL import Image
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import WhitespaceSplit
-from transformers import CLIPImageProcessor, LlavaProcessor, PreTrainedTokenizerFast
+from transformers import (
+    AutoConfig,
+    CLIPImageProcessor,
+    Gemma4Config,
+    Gemma4UnifiedAudioConfig,
+    Gemma4UnifiedConfig,
+    Gemma4UnifiedTextConfig,
+    Gemma4UnifiedVisionConfig,
+    LlavaProcessor,
+    PreTrainedTokenizerFast,
+)
 
 from sglang.srt.hf_transformers import (
     get_config,
@@ -235,6 +245,112 @@ class TestHFTransformersLoading(unittest.TestCase):
                 self.assertTrue(torch.isfinite(batch["pixel_values"]).all())
                 self.assertEqual(batch["input_ids"].tolist(), [[3, 3, 3, 3, 5]])
                 self.assertEqual(batch["attention_mask"].tolist(), [[1, 1, 1, 1, 1]])
+
+
+class TestGemma4UnifiedConfigLoading(unittest.TestCase):
+    """QAT exports omit computed fields supplied by the native unified configs."""
+
+    def load_config(self, **overrides):
+        config_dict = {
+            "model_type": "gemma4_unified",
+            "architectures": ["Gemma4UnifiedForConditionalGeneration"],
+            "text_config": {
+                "model_type": "gemma4_unified_text",
+                "hidden_size": 3840,
+                "num_hidden_layers": 6,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 8,
+                "num_global_key_value_heads": 1,
+                "attention_k_eq_v": True,
+                "head_dim": 256,
+                "global_head_dim": 512,
+                "layer_types": ["sliding_attention"] * 5 + ["full_attention"],
+            },
+            "vision_config": {
+                "model_type": "gemma4_unified_vision",
+                "patch_size": 16,
+                "pooling_kernel_size": 3,
+                "mm_embed_dim": 3840,
+                "mm_posemb_size": 1120,
+                "output_proj_dims": 3840,
+            },
+            "audio_config": {
+                "model_type": "gemma4_unified_audio",
+                "audio_embed_dim": 640,
+            },
+        }
+        config_dict.update(overrides)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        Path(directory.name, "config.json").write_text(json.dumps(config_dict))
+        return (
+            AutoConfig.from_pretrained(directory.name, local_files_only=True),
+            get_config(directory.name, trust_remote_code=False, local_files_only=True),
+        )
+
+    def test_qat_config_restores_derived_modality_fields(self):
+        for config in self.load_config():
+            with self.subTest(loader=type(config).__name__):
+                self.assertIs(type(config), Gemma4UnifiedConfig)
+                self.assertIsInstance(config.text_config, Gemma4UnifiedTextConfig)
+                self.assertIsInstance(config.vision_config, Gemma4UnifiedVisionConfig)
+                self.assertIsInstance(config.audio_config, Gemma4UnifiedAudioConfig)
+                self.assertEqual(config.vision_config.model_patch_size, 48)
+                self.assertEqual(config.audio_config.hidden_size, 640)
+                self.assertEqual(config.audio_config.output_proj_dims, 640)
+                self.assertEqual(config.audio_config.audio_samples_per_token, 640)
+
+    def test_non_qat_explicit_derived_fields_remain_compatible(self):
+        for config in self.load_config(
+            vision_config={
+                "model_type": "gemma4_unified_vision",
+                "patch_size": 16,
+                "pooling_kernel_size": 3,
+                "model_patch_size": 48,
+                "output_proj_dims": 3840,
+            },
+            audio_config={
+                "model_type": "gemma4_unified_audio",
+                "audio_embed_dim": 640,
+                "hidden_size": 640,
+                "output_proj_dims": 640,
+                "audio_samples_per_token": 640,
+            },
+        ):
+            self.assertIs(type(config), Gemma4UnifiedConfig)
+            self.assertEqual(config.vision_config.model_patch_size, 48)
+            self.assertEqual(config.audio_config.output_proj_dims, 640)
+
+    def test_derived_fields_follow_non_default_dimensions(self):
+        for config in self.load_config(
+            vision_config={"patch_size": 8, "pooling_kernel_size": 2},
+            audio_config={"audio_embed_dim": 320},
+        ):
+            self.assertEqual(config.vision_config.model_patch_size, 16)
+            self.assertEqual(config.audio_config.output_proj_dims, 320)
+            self.assertEqual(config.audio_config.audio_samples_per_token, 320)
+
+    def test_optional_modalities_stay_disabled(self):
+        for config in self.load_config(vision_config=None, audio_config=None):
+            self.assertIsNone(config.vision_config)
+            self.assertIsNone(config.audio_config)
+
+    def test_attention_shape_normalization_is_preserved(self):
+        _, config = self.load_config()
+        text = config.text_config
+        self.assertEqual((text.head_dim, text.num_key_value_heads), (512, 1))
+        self.assertEqual((text.swa_head_dim, text.swa_num_key_value_heads), (256, 8))
+        self.assertEqual(config.eoa_token_id, config.eoa_token_index)
+
+    def test_tower_based_gemma4_keeps_its_native_config(self):
+        for config in self.load_config(
+            model_type="gemma4",
+            architectures=["Gemma4ForConditionalGeneration"],
+            text_config={"model_type": "gemma4_text"},
+            vision_config=None,
+            audio_config=None,
+        ):
+            self.assertIs(type(config), Gemma4Config)
 
 
 if __name__ == "__main__":
