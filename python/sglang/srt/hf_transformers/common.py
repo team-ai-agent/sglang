@@ -305,6 +305,13 @@ except ImportError:
     pass
 
 
+try:
+    from transformers import Gemma4UnifiedConfig as _HFGemma4UnifiedConfig
+
+    _CONFIG_REGISTRY["gemma4_unified"] = _HFGemma4UnifiedConfig
+except ImportError:
+    pass
+
 # Bare register: `get_config` re-parses every registry entry through its own
 # class, so AutoConfig need not resolve to it.
 #

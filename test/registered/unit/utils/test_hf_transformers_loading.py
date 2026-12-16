@@ -338,6 +338,8 @@ class TestGemma4UnifiedConfigLoading(unittest.TestCase):
     def test_attention_shape_normalization_is_preserved(self):
         _, config = self.load_config()
         text = config.text_config
+        self.assertFalse(config.is_heterogeneous)
+        self.assertFalse(text.is_heterogeneous)
         self.assertEqual((text.head_dim, text.num_key_value_heads), (512, 1))
         self.assertEqual((text.swa_head_dim, text.swa_num_key_value_heads), (256, 8))
         self.assertEqual(config.eoa_token_id, config.eoa_token_index)
