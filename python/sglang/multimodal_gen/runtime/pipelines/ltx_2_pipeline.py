@@ -771,7 +771,7 @@ class LTX2TwoStagePipeline(_BaseLTX2Pipeline):
             lora_path=self._distilled_lora_path,
             target="transformer_2",
             strength=self.STAGE_2_DISTILLED_LORA_STRENGTH,
-            merge_weights=True,
+            merge_mode="auto",
         )
 
     def _can_merge_stage1_distilled_into_base(self, server_args: ServerArgs) -> bool:
@@ -795,6 +795,7 @@ class LTX2TwoStagePipeline(_BaseLTX2Pipeline):
 
         Stage 1 then runs on the base; stage 2 adds a dynamic delta of
         ``stage2 - stage1`` strength on top. No per-request merge/unmerge.
+        If the adapter stays dynamic, both stages use their full strengths.
         """
         self._stage1_distilled_in_base = False
         self._stage1_distilled_base_strength = None
@@ -808,11 +809,9 @@ class LTX2TwoStagePipeline(_BaseLTX2Pipeline):
             lora_path=self._distilled_lora_path,
             target="transformer",
             strength=strength,
-            merge_weights=True,
+            merge_mode="auto",
         )
-        if self._uses_dtensor_weights(self.lora_layers):
-            # Unsupported layout; undo and fall back to per-request merge.
-            self.deactivate_lora_weights(target="transformer")
+        if not self.is_lora_merged.get("transformer", False):
             return
 
         for layer in self.lora_layers.values():
@@ -1010,13 +1009,13 @@ class LTX2TwoStagePipeline(_BaseLTX2Pipeline):
             if phase == "stage2":
                 # premerged modes keep official LTX-2.3 fused stage-2 LoRA; original
                 # avoids single-DiT request-time merge/unmerge with dynamic LoRA
-                set_lora_kwargs["merge_weights"] = self._should_merge_lora_for_phase(
-                    phase
+                set_lora_kwargs["merge_mode"] = (
+                    "auto" if self._should_merge_lora_for_phase(phase) else "dynamic"
                 )
             elif phase == "stage1" and self.pipeline_name == "LTX2TwoStageHQPipeline":
                 # Official HQ also builds stage 1 with distilled LoRA fused.
-                set_lora_kwargs["merge_weights"] = self._should_merge_lora_for_phase(
-                    phase
+                set_lora_kwargs["merge_mode"] = (
+                    "auto" if self._should_merge_lora_for_phase(phase) else "dynamic"
                 )
             self.set_lora(
                 **set_lora_kwargs,
