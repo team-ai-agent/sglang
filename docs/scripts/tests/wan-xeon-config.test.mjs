@@ -6,6 +6,15 @@ import test from "node:test";
 for (const version of ["1", "2"]) {
   const source = readFileSync(new URL(`../../src/snippets/configs/Wan/wan2${version}.jsx`, import.meta.url), "utf8");
   const { config } = await import("data:text/javascript," + encodeURIComponent(source));
+  const models = version === "1" ? {
+    "t2v-14b": "Wan-AI/Wan2.1-T2V-14B-Diffusers",
+    "i2v-14b": "Wan-AI/Wan2.1-I2V-14B-720P-Diffusers",
+    "t2v-1_3b": "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
+  } : {
+    "t2v-14b": "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
+    "i2v-14b": "Wan-AI/Wan2.2-I2V-A14B-Diffusers",
+    "ti2v-5b": "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+  };
   const selection = (overrides = {}) => ({
     ...config.commandBuilder.defaultSelection,
     ...Object.fromEntries(config.overlayDims.map((dim) => [dim.id, dim.default])),
@@ -24,9 +33,7 @@ for (const version of ["1", "2"]) {
       assert.equal(payload.seed, 42);
       assert.equal(payload.seconds, undefined);
       assert.equal(payload.input_reference, variant === "i2v-14b" ? "{{INPUT_IMAGE}}" : undefined);
-      assert.equal(payload.model, version === "1"
-        ? `Wan-AI/Wan2.1-${variant === "t2v-14b" ? "T2V-14B" : "I2V-14B-720P"}-Diffusers`
-        : `Wan-AI/Wan2.2-${variant === "t2v-14b" ? "T2V" : "I2V"}-A14B-Diffusers`);
+      assert.equal(payload.model, models[variant]);
       assert.equal(spawnSync("bash", ["-n"], { input: config.curl(s) }).status, 0);
       const result = config.commandBuilder.resolveDeployment(s);
       assert.deepEqual(result.builder.errors, []);
@@ -45,9 +52,7 @@ for (const version of ["1", "2"]) {
         if (hw === "xeon" && option.id.endsWith("14b")) continue;
         const s = selection({ hw, variant: option.id });
         assert.deepEqual(body(s), {
-          model: hw === "xeon"
-            ? `Wan-AI/Wan2.${version}-${version === "1" ? "T2V-1.3B" : "TI2V-5B"}-Diffusers`
-            : body(selection({ variant: option.id })).model,
+          model: models[option.id],
           prompt: "A quiet street at dusk",
           ...(option.id.startsWith("i2v") ? { input_reference: "{{INPUT_IMAGE}}" } : {}),
         });
