@@ -81,9 +81,25 @@ Select **XEON** in the command builder. The 14B T2V and I2V requests explicitly
 use the following smaller workload instead of inheriting the large video API
 defaults:
 
-| Checkpoints | Size (width x height) | Frames | Denoising steps | Seed |
-| --- | --- | ---: | ---: | ---: |
-| T2V 14B / I2V 14B 720P | 384x224 | 9 | 20 | 42 |
+| Checkpoints | Size (width x height) | Frames | Denoising steps | Seed | Quality |
+| --- | --- | ---: | ---: | ---: | --- |
+| T2V 14B / I2V 14B 720P | 384x224 | 9 | 20 | 42 | exact |
+
+Measured on Team-AI server `800237`, dual-socket Xeon 6972P, native CPU SGLang
+`47a7e2e0a`, PyTorch `2.14.0+cpu`, with image-equivalent Intel OpenMP,
+tcmalloc and TBB preloads:
+
+| Checkpoint | Startup to healthy (s) | POST to completed (s) | MP4 frames / FPS / duration (s) | Inspection |
+| --- | ---: | ---: | --- | --- |
+| T2V 14B | 310.24 | 190.25 | 9 / 24 / 0.38 | Recognizable dusk street; coherent scene |
+| I2V 14B 720P | 170.08 | 165.26 | 9 / 24 / 0.38 | Reference street preserved; oversaturated colors |
+
+These are single-request observations, not latency percentiles or a
+same-workload kernel speedup. Startup includes loading and warmup; request
+timing ends when the asynchronous job completes and excludes client download.
+The generated MP4s were downloaded, decoded and inspected across all frames.
+The clip is deliberately very short, and the I2V color shift is not a
+production-quality result.
 
 This is a short **smoke test**, not a production-quality video recipe. Increasing
 resolution, frames or steps increases CPU work; full-size requests can take
