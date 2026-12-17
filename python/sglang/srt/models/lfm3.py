@@ -476,6 +476,40 @@ class Lfm3ShortConv(nn.Module):
         else:
             self.register_parameter("conv_bias", None)
 
+    def _conv_cpu(
+        self,
+        proj: torch.Tensor,
+        conv_state: torch.Tensor,
+        mamba_indices: torch.Tensor,
+        query_start_loc: torch.Tensor,
+    ) -> torch.Tensor:
+        Bx, C_gate = _lfm3_conv_input_gate(proj)
+        weight = (
+            self.conv_weight
+            if self.conv_weight.dtype == Bx.dtype
+            else self.conv_weight.to(Bx.dtype)
+        )
+        bias = (
+            None
+            if self.conv_bias is None
+            else (
+                self.conv_bias
+                if self.conv_bias.dtype == Bx.dtype
+                else self.conv_bias.to(Bx.dtype)
+            )
+        )
+        has_init = _ones_flags(mamba_indices.shape[0], proj.device)
+        y = torch.ops.sgl_kernel.short_conv1d_cpu(
+            Bx,
+            weight,
+            bias,
+            conv_state,
+            mamba_indices,
+            has_init,
+            query_start_loc,
+        )
+        return C_gate * y
+
     def _conv_prefill(
         self,
         proj: torch.Tensor,
@@ -504,6 +538,10 @@ class Lfm3ShortConv(nn.Module):
         if proj.shape[0] == 0:
             return proj.new_zeros(0, D)
         if not _use_cute_conv:
+            if proj.device.type == "cpu" and hasattr(
+                torch.ops.sgl_kernel, "short_conv1d_cpu"
+            ):
+                return self._conv_cpu(proj, conv_state, mamba_indices, query_start_loc)
             # Torch fallback: form Bx, run the channel-major F.conv1d
             # path on the transpose, then apply the C gate and return token-major.
             Bx, C_gate = _lfm3_conv_input_gate(proj)
@@ -610,6 +648,12 @@ class Lfm3ShortConv(nn.Module):
         values of that window in place. Other devices use the compiled torch fallback.
         """
         if not _use_cute_conv:
+            if proj.device.type == "cpu" and hasattr(
+                torch.ops.sgl_kernel, "short_conv1d_cpu"
+            ):
+                batch = proj.shape[0]
+                qsl = torch.arange(batch + 1, dtype=torch.int32, device=proj.device)
+                return self._conv_cpu(proj, conv_state, mamba_indices[:batch], qsl)
             return _lfm3_conv_decode_torch(
                 proj, conv_state, self.conv_weight, self.conv_bias, mamba_indices
             )
