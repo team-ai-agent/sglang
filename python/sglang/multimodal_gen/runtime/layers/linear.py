@@ -432,8 +432,9 @@ def rows_of_one_buffer(parts: list[torch.Tensor]) -> torch.Tensor | None:
 def apply_amx_packed_linear(
     x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
 ) -> torch.Tensor:
+    """Normalize activation layout before calling the packed AMX kernel."""
     output = torch.ops.sgl_kernel.weight_packed_linear(
-        x.reshape(-1, x.shape[-1]).to(weight.dtype),
+        x.to(weight.dtype).contiguous().view(-1, x.shape[-1]),
         weight,
         bias,
         True,  # is_vnni
