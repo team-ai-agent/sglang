@@ -22,6 +22,7 @@ limitations under the License.
 
 // silu_and_mul
 at::Tensor silu_and_mul_cpu(at::Tensor& input);
+void silu_and_mul_clamp_cpu(const at::Tensor& input, at::Tensor& output, double swiglu_limit);
 
 // gelu_and_mul
 at::Tensor gelu_tanh_and_mul_cpu(const at::Tensor& input);
@@ -71,6 +72,8 @@ std::tuple<at::Tensor, at::Tensor> fused_scale_residual_norm_scale_shift_cpu(
 
 // qwen3_next_rmsnorm_gated
 at::Tensor fused_rmsnorm_gated_cpu(at::Tensor& input, at::Tensor& weight, at::Tensor& gate, double eps);
+at::Tensor fused_rmsnorm_sigmoid_gated_cpu(
+    const at::Tensor& input, const std::optional<at::Tensor>& weight, const at::Tensor& gate, double eps);
 
 // fused_add_rmsnorm
 void fused_add_rmsnorm_cpu(at::Tensor& input, at::Tensor& residual, at::Tensor& weight, double eps);
@@ -449,7 +452,8 @@ at::Tensor shared_expert_cpu(
     const std::optional<at::Tensor>& w1_scale,
     const std::optional<at::Tensor>& w2_scale,
     const std::optional<std::vector<int64_t>> block_size,
-    bool is_vnni);
+    bool is_vnni,
+    const std::optional<double>& limit);
 
 // weight absorption
 std::tuple<at::Tensor, at::Tensor, at::Tensor> qkv_proj_with_rope(
@@ -655,6 +659,8 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   // activation
   m.def("silu_and_mul_cpu(Tensor input) -> Tensor");
   m.impl("silu_and_mul_cpu", torch::kCPU, &silu_and_mul_cpu);
+  m.def("silu_and_mul_clamp_cpu(Tensor input, Tensor(a!) output, float swiglu_limit) -> ()");
+  m.impl("silu_and_mul_clamp_cpu", torch::kCPU, &silu_and_mul_clamp_cpu);
   m.def("gelu_tanh_and_mul_cpu(Tensor input) -> Tensor");
   m.impl("gelu_tanh_and_mul_cpu", torch::kCPU, &gelu_tanh_and_mul_cpu);
   m.def("gelu_and_mul_cpu(Tensor input) -> Tensor");
@@ -677,6 +683,8 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("l2norm_cpu", torch::kCPU, &l2norm_cpu);
   m.def("fused_rmsnorm_gated_cpu(Tensor input, Tensor weight, Tensor gate, float eps) -> Tensor");
   m.impl("fused_rmsnorm_gated_cpu", torch::kCPU, &fused_rmsnorm_gated_cpu);
+  m.def("fused_rmsnorm_sigmoid_gated_cpu(Tensor input, Tensor? weight, Tensor gate, float eps) -> Tensor");
+  m.impl("fused_rmsnorm_sigmoid_gated_cpu", torch::kCPU, &fused_rmsnorm_sigmoid_gated_cpu);
   m.def("fused_add_rmsnorm_cpu(Tensor(a!) input, Tensor(a!) residual, Tensor weight, float eps) -> ()");
   m.impl("fused_add_rmsnorm_cpu", torch::kCPU, &fused_add_rmsnorm_cpu);
   m.def("gemma_fused_add_rmsnorm_cpu(Tensor(a!) input, Tensor(a!) residual, Tensor weight, float eps) -> ()");
@@ -967,7 +975,7 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def(
       "shared_expert_cpu(Tensor hidden_states, Tensor w1, Tensor w2, Tensor? fused_experts_out, float? "
       "routed_scaling_factor, bool inplace, bool use_int8_w8a8, bool use_fp8_w8a16, Tensor? w1_scale, Tensor? "
-      "w2_scale, int[]? block_size, bool is_vnni) -> Tensor");
+      "w2_scale, int[]? block_size, bool is_vnni, float? limit=None) -> Tensor");
   m.impl("shared_expert_cpu", torch::kCPU, &shared_expert_cpu);
 
   // causal conv1d
