@@ -13,14 +13,6 @@ in which the support status and example commands can be found.
 
 ## Installation
 
-### Diffusion tensor layouts
-
-CPU fused diffusion normalization requires input and residual last dimensions to
-be contiguous. The runtime packs strided activations before calling the fused kernels,
-including the transposed activations produced by LongLive's causal video
-transformer. This changes only storage layout, not values, dtype, or modulation
-broadcasting. Builds without the fused CPU operator retain the native fallback.
-
 ### Install Using Docker
 
 It is recommended to use Docker for setting up the SGLang environment.
