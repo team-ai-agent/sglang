@@ -228,6 +228,26 @@ Notes:
 3. A warmup step is automatically triggered when the service is started.
     The server is ready when you see the log `The server is fired up and ready to roll!`.
 
+### CPU memory sizing
+
+With automatic core binding, each rank sizes its cache against both its
+host/container memory share and the available memory on its NUMA node.
+CBB groups on the same NUMA node share that node's budget. Free memory on
+unused NUMA nodes is not a substitute for memory on the rank's bound node.
+
+The automatically selected `--mem-fraction-static` is at most `0.9` on CPU,
+leaving headroom for runtime allocations and the OS. Model weights are charged
+before the remaining budget is split between Mamba state and KV cache, or
+between full-attention and sliding-window KV pools. An explicit
+`--mem-fraction-static` is honored; increasing it reduces runtime headroom.
+Use `--max-total-tokens` to cap KV capacity, and `--max-mamba-cache-size` to
+cap hybrid state capacity when needed. A token cap alone does not cap the
+Mamba state pool.
+
+For custom `SGLANG_CPU_OMP_THREADS_BIND` mappings, automatic NUMA memory
+accounting is not available. Set explicit cache limits appropriate for the
+NUMA nodes shared by those ranks.
+
 ### CPU Graph for Decode and Prefill
 
 On Intel AMX systems, `torch.compile` can reduce Python overhead for CPU graph

@@ -343,6 +343,10 @@ def handle_mem_fraction_static(server_args: Any):
             if gpu_mem is not None
             else 0.95
         )
+        if cfg.device == "cpu":
+            # CPU allocations share NUMA RAM with request tables, packed-weight
+            # temporaries and the OS. A GPU-sized fixed reserve is insufficient.
+            mem_fraction_static = min(mem_fraction_static, 0.9)
 
         # Multimodal models need more memory for the image processing.
         if is_vlm:
