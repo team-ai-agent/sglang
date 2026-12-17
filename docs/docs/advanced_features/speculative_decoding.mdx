@@ -116,7 +116,7 @@ SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3,
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Ngram cache from previous tokens</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>No</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>--speculative-algorithm NGRAM</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA, CPU, or Intel XPU; no DP attention (<code>--attn-dp-size</code> &gt; 1); disables mixed chunked prefill</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA, CPU, or Intel XPU; no sliding-window attention on <code>intel_amx</code> CPU; no DP attention (<code>--attn-dp-size</code> &gt; 1); disables mixed chunked prefill</td>
     </tr>
 </tbody>
 </table>
@@ -970,6 +970,7 @@ Enable it with:
 
 Notes:
 - Ngram speculative decoding supports **CUDA, CPU, and Intel XPU** devices.
+- The `intel_amx` CPU attention backend rejects NGRAM with sliding-window attention at startup (for example, GPT-OSS and Gemma4). Its CPU kernel cannot combine the verification tree mask with a sliding window. Remove `--speculative-algorithm NGRAM` for these models on Xeon; disabling hybrid SWA memory does not remove this attention restriction.
 - It currently **does not support** DP attention (`--attn-dp-size` > 1).
 - It disables mixed chunked prefill. The overlap scheduler stays on, except on CPU.
 - If `--speculative-ngram-max-bfs-breadth > 1` (thus `speculative_eagle_topk > 1`) and `page_size > 1`, use `--attention-backend flashinfer`; otherwise the server will error.
