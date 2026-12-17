@@ -147,7 +147,7 @@ class TestCPUMemoryFraction(CustomTestCase):
             with open(os.path.join(path, "config.json"), "w") as f:
                 json.dump(config, f)
             for target, explicit, expected in (
-                ("cpu", None, 0.9),
+                ("cpu", None, 0.85),
                 ("cpu", 0.95, 0.95),
                 ("cpu", 0.7, 0.7),
                 ("cuda", None, 0.98),

@@ -235,7 +235,7 @@ host/container memory share and the available memory on its NUMA node.
 CBB groups on the same NUMA node share that node's budget. Free memory on
 unused NUMA nodes is not a substitute for memory on the rank's bound node.
 
-The automatically selected `--mem-fraction-static` is at most `0.9` on CPU,
+The automatically selected `--mem-fraction-static` is at most `0.85` on CPU,
 leaving headroom for runtime allocations and the OS. Model weights are charged
 before the remaining budget is split between Mamba state and KV cache, or
 between full-attention and sliding-window KV pools. An explicit
