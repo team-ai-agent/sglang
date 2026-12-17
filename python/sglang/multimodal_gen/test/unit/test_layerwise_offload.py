@@ -245,6 +245,94 @@ def _server_args(**kwargs):
     return _TestServerArgs(**defaults)
 
 
+@pytest.fixture(autouse=True)
+def _accelerator_offload_platform(monkeypatch):
+    # Most tests simulate accelerator offload using CPU tensors.
+    monkeypatch.setattr(layerwise_offload_mod.current_platform, "is_cpu", lambda: False)
+
+
+@pytest.mark.parametrize(
+    "pipeline_class_name", ["LTX2Pipeline", "LTX2TwoStagePipeline"]
+)
+@pytest.mark.parametrize("quantization", [None, "fp8"])
+@pytest.mark.parametrize("load_diffusion_decoder", [False, True])
+def test_cpu_layerwise_offload_is_noop(
+    monkeypatch, pipeline_class_name, quantization, load_diffusion_decoder
+):
+    monkeypatch.setattr(layerwise_offload_mod.current_platform, "is_cpu", lambda: True)
+    device_module = Mock(return_value=torch.cpu)
+    monkeypatch.setattr(layerwise_offload_mod.torch, "get_device_module", device_module)
+    model = _NestedDummyModel()
+    model.register_buffer("cache", torch.arange(4))
+    parameters = dict(model.named_parameters())
+    pointers = {name: p.data_ptr() for name, p in parameters.items()}
+    strides = {name: p.stride() for name, p in parameters.items()}
+    expected = model.encoder.blocks[0].weight @ torch.ones(3)
+    cache = model.cache
+    args = _server_args(
+        pipeline_class_name=pipeline_class_name,
+        quantization=quantization,
+        load_diffusion_decoder=load_diffusion_decoder,
+        dit_layerwise_offload=True,
+        layerwise_offload_components=["dit"],
+        _explicit_arg_names={"dit_layerwise_offload"},
+        pin_cpu_memory=True,
+    )
+
+    for _ in range(2):
+        configured = configure_layerwise_offload_modules(
+            {"transformer": model},
+            args,
+            component_names=args.layerwise_offload_components,
+        )
+        assert configured == []
+
+    device_module.assert_not_called()
+    assert not is_layerwise_offloaded_module(model)
+    assert args.residency_mode("transformer") == RESIDENT
+    assert model.cache is cache
+    for name, parameter in model.named_parameters():
+        assert parameter is parameters[name]
+        assert parameter.data_ptr() == pointers[name]
+        assert parameter.stride() == strides[name]
+        assert parameter.device == torch.device("cpu")
+    assert all(
+        not block._forward_pre_hooks and not block._forward_hooks
+        for block in model.modules()
+    )
+    torch.testing.assert_close(
+        model.encoder.blocks[0].weight @ torch.ones(3), expected, rtol=0, atol=0
+    )
+
+
+@pytest.mark.parametrize("component_names", [None, ["dit"], ["all"], ["text_encoder"]])
+@pytest.mark.parametrize("canonical", [False, True])
+def test_cpu_layerwise_selection_keeps_components_resident(
+    monkeypatch, component_names, canonical
+):
+    monkeypatch.setattr(layerwise_offload_mod.current_platform, "is_cpu", lambda: True)
+    args = _server_args(
+        component_residency=(
+            {"transformer": LAYERWISE_OFFLOAD, "text_encoder": LAYERWISE_OFFLOAD}
+            if canonical
+            else None
+        )
+    )
+    modules = {
+        "transformer": _NestedDummyModel(),
+        "text_encoder": torch.nn.Linear(4, 4),
+        "scheduler": object(),
+    }
+
+    configured = configure_layerwise_offload_modules(
+        modules, args, component_names=component_names
+    )
+    assert configured == []
+    assert not is_layerwise_offloaded_module(modules["transformer"])
+    assert args.residency_mode("transformer") == RESIDENT
+    assert args.residency_mode("text_encoder") == RESIDENT
+
+
 def test_layerwise_offload_preserves_non_contiguous_stride(monkeypatch):
     monkeypatch.setattr(
         layerwise_offload_mod.torch, "get_device_module", lambda: _FakeDeviceModule
