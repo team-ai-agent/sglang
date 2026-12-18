@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from sglang.kernels.ops.diffusion.modulate import scale_shift_triton
 from sglang.multimodal_gen.runtime.layers import layernorm
@@ -132,3 +133,93 @@ def test_has_sgl_kernel_op_probes_and_warns_once(monkeypatch):
         assert mock_logger.warning.call_count == 1
     finally:
         layernorm._has_sgl_kernel_op.cache_clear()
+
+
+def _make_layout_input(dtype, hidden_size, layout):
+    if layout == "transposed":
+        return torch.randn(2, hidden_size, 12, dtype=dtype).transpose(1, 2)
+    if layout == "strided":
+        return torch.randn(2, 12, 2 * hidden_size, dtype=dtype)[..., ::2]
+    if layout == "contiguous":
+        return torch.randn(2, 12, hidden_size, dtype=dtype)
+    raise ValueError(f"Unknown input layout: {layout}")
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("hidden_size", [256, 3072])
+@pytest.mark.parametrize("layer_cls", [LayerNormScaleShift, RMSNormScaleShift])
+@pytest.mark.parametrize("layout", ["contiguous", "transposed", "strided"])
+def test_cpu_norm_accepts_noncontiguous_input(dtype, hidden_size, layer_cls, layout):
+    if not layernorm._has_sgl_kernel_op("fused_norm_scale_shift_cpu"):
+        pytest.skip("requires the real CPU fused normalization kernel")
+    torch.manual_seed(42)
+    x = _make_layout_input(dtype, hidden_size, layout)
+    modulation = torch.randn(2, 3, 6, hidden_size, dtype=torch.float32)
+    shift, scale, *_ = modulation.chunk(6, dim=2)
+    layer = layer_cls(hidden_size, elementwise_affine=False, dtype=torch.float32)
+    before = x.clone()
+    actual = layer.forward_cpu(x, shift, scale)
+    expected = layer.forward_cpu(x.contiguous(), shift, scale)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(x, before, rtol=0, atol=0)
+    assert actual.dtype == dtype
+
+    normalized = (
+        F.layer_norm(x.float(), (hidden_size,), eps=layer.eps)
+        if layer_cls is LayerNormScaleShift
+        else x.float()
+        * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + layer.eps)
+    )
+    scale = scale_shift_triton.expand_scale_shift_cpu_param(scale, x)
+    shift = scale_shift_triton.expand_scale_shift_cpu_param(shift, x)
+    reference = (normalized * (1 + scale) + shift).to(dtype)
+    tolerance = 2e-2 if dtype == torch.bfloat16 else 2e-3
+    torch.testing.assert_close(actual, reference, rtol=tolerance, atol=tolerance)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("hidden_size", [256, 3072])
+@pytest.mark.parametrize("tensor_gate", [False, True])
+@pytest.mark.parametrize(
+    "residual_layout,input_layout",
+    [
+        ("contiguous", "contiguous"),
+        ("transposed", "contiguous"),
+        ("contiguous", "transposed"),
+        ("strided", "strided"),
+    ],
+)
+def test_cpu_residual_norm_accepts_noncontiguous_inputs(
+    dtype, hidden_size, tensor_gate, residual_layout, input_layout
+):
+    if not layernorm._has_sgl_kernel_op("fused_scale_residual_norm_scale_shift_cpu"):
+        pytest.skip("requires the real CPU fused residual normalization kernel")
+    torch.manual_seed(42)
+    residual = _make_layout_input(dtype, hidden_size, residual_layout)
+    x = _make_layout_input(dtype, hidden_size, input_layout)
+    shift, scale, gate, *_ = torch.randn(
+        2, 3, 6, hidden_size, dtype=torch.float32
+    ).chunk(6, dim=2)
+    gate = gate if tensor_gate else 1
+    layer = ScaleResidualLayerNormScaleShift(
+        hidden_size, elementwise_affine=False, dtype=torch.float32
+    )
+    before = (residual.clone(), x.clone())
+    actual = layer.forward_cpu(residual, x, gate, shift, scale)
+    expected = layer.forward_cpu(
+        residual.contiguous(), x.contiguous(), gate, shift, scale
+    )
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close((residual, x), before, rtol=0, atol=0)
+    assert all(output.dtype == dtype for output in actual)
+
+    gate = (
+        scale_shift_triton.expand_scale_shift_cpu_param(gate, x) if tensor_gate else 1
+    )
+    residual_reference = (residual.float() + x.float() * gate).to(dtype)
+    normalized = F.layer_norm(residual_reference.float(), (hidden_size,), eps=layer.eps)
+    scale = scale_shift_triton.expand_scale_shift_cpu_param(scale, x)
+    shift = scale_shift_triton.expand_scale_shift_cpu_param(shift, x)
+    reference = ((normalized * (1 + scale) + shift).to(dtype), residual_reference)
+    tolerance = 2e-2 if dtype == torch.bfloat16 else 2e-3
+    torch.testing.assert_close(actual, reference, rtol=tolerance, atol=tolerance)
