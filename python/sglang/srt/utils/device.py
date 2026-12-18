@@ -542,9 +542,7 @@ def get_available_gpu_memory(
 
     elif device == "cpu":
         # TODO: rename the variables in the current function to be not GPU specific
-        total_free_memory = get_free_cpu_memory()
-        n_node = len(get_cpu_ids_by_node()) or 1
-        free_gpu_memory = round(total_free_memory / n_node, 3)
+        _, free_gpu_memory = _get_cpu_memory_info(gpu_id)
     elif device == "npu":
         num_gpus = torch.npu.device_count()
         assert gpu_id < num_gpus
@@ -1080,21 +1078,92 @@ def get_mlu_memory_capacity():
     return torch.mlu.mem_get_info()[1] // 1024 // 1024  # unit: MB
 
 
+@lru_cache(maxsize=1)
+def _cpu_memory_node_shares():
+    cpu_to_node = {cpu: node for cpu, _, _, node, _ in parse_lscpu_topology()}
+    groups = [
+        {cpu_to_node[int(cpu)] for cpu in cpus.split(",")}
+        for cpus in get_cpu_ids_by_node()
+    ]
+    shares = defaultdict(int)
+    for nodes in groups:
+        for node in nodes:
+            shares[node] += 1
+    return [{node: shares[node] for node in nodes} for nodes in groups]
+
+
+def _get_cpu_memory_info(gpu_id: Optional[int] = None) -> Tuple[int, int]:
+    """CPU rank capacity and available bytes, bounded by its NUMA memory share."""
+    n_groups = len(get_cpu_ids_by_node()) or 1
+    total = psutil.virtual_memory().total
+    instance_max = get_instance_memory_status("/sys/fs/cgroup/memory.max")
+    if instance_max is not None:
+        total = min(total, instance_max)
+    capacity = total // n_groups
+    available = get_free_cpu_memory() // n_groups
+    if os.environ.get("SGLANG_CPU_OMP_THREADS_BIND", "all") != "all":
+        return capacity, available
+
+    groups = _cpu_memory_node_shares()
+    if not groups:
+        return capacity, available
+    selected = groups if gpu_id is None else [groups[gpu_id]]
+    node_info = {}
+    try:
+        for node in {node for group in selected for node in group}:
+            with open(f"/sys/devices/system/node/node{node}/meminfo") as f:
+                counters = {
+                    fields[2].rstrip(":"): int(fields[3]) * 1024
+                    for line in f
+                    if len(fields := line.split()) >= 4
+                }
+            # File LRUs exclude tmpfs/shmem, unlike FilePages. Anonymous model
+            # weights and state pools must never be treated as reclaimable.
+            reclaimable = sum(
+                counters[key]
+                for key in ("Active(file)", "Inactive(file)", "SReclaimable")
+            )
+            node_info[node] = (
+                counters["MemTotal"],
+                counters["MemFree"] + reclaimable,
+            )
+    except (OSError, KeyError, ValueError) as error:
+        logger.warning(
+            "Cannot read NUMA-local CPU memory (%s); using the host/cgroup "
+            "share. Set --max-total-tokens if NUMA nodes are unevenly loaded.",
+            error,
+        )
+        return capacity, available
+
+    # CBB binding groups can share a NUMA node; they cannot each claim its RAM.
+    capacity = min(
+        capacity,
+        *(
+            sum(node_info[node][0] // share for node, share in group.items())
+            for group in selected
+        ),
+    )
+    available = min(
+        available,
+        *(
+            sum(node_info[node][1] // share for node, share in group.items())
+            for group in selected
+        ),
+    )
+    return capacity, available
+
+
 def get_cpu_memory_capacity():
     # Per-rank memory capacity cannot be determined for customized core settings
-    if os.environ.get("SGLANG_CPU_OMP_THREADS_BIND", ""):
+    if os.environ.get("SGLANG_CPU_OMP_THREADS_BIND", "all") != "all":
         logger.warning(
             "SGLANG_CPU_OMP_THREADS_BIND is set for explicit control of CPU cores for each TP rank."
             "Please beware that in this case the available memory amounts of the ranks cannot be determined in prior."
-            "You need to set proper --max-total-tokens to avoid the out-of-memory error."
+            "You need to set proper --max-total-tokens and, for hybrid models, "
+            "--max-mamba-cache-size to avoid the out-of-memory error."
         )
         return None
-    n_node = len(get_cpu_ids_by_node()) or 1
-    total_cpu_memory = psutil.virtual_memory().total
-    instance_max_cpu_memory = get_instance_memory_status("/sys/fs/cgroup/memory.max")
-    if instance_max_cpu_memory is not None:
-        total_cpu_memory = min(total_cpu_memory, instance_max_cpu_memory)
-    per_node_mem = total_cpu_memory / n_node
+    per_node_mem, _ = _get_cpu_memory_info()
     # Retrieved value in Byte, need MB
     return float(per_node_mem // (1 << 20))
 

@@ -343,6 +343,10 @@ def handle_mem_fraction_static(server_args: Any):
             if gpu_mem is not None
             else 0.95
         )
+        if cfg.device == "cpu":
+            # Request tables and packed-weight/runtime buffers also need NUMA
+            # RAM. Reserve proportional headroom beyond the KV/state pools.
+            mem_fraction_static = min(mem_fraction_static, 0.85)
 
         # Multimodal models need more memory for the image processing.
         if is_vlm:
