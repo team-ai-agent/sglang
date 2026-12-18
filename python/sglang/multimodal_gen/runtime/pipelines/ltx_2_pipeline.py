@@ -58,6 +58,7 @@ from sglang.multimodal_gen.runtime.server_args import (
     _normalize_ltx2_two_stage_device_mode,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.multimodal_gen.runtime.weights.source import parse_weight_source
 
 logger = init_logger(__name__)
 
@@ -371,11 +372,25 @@ class _BaseLTX2Pipeline(LoRAPipeline):
 
     @classmethod
     def _maybe_route_dev_transformer(cls, model_path: str, server_args: ServerArgs):
-        """Point the transformer at `transformer_full/` for the dev variant."""
+        """Resolve the unindexed dev transformer before routing to its local path."""
         if not cls._is_dev_variant(server_args):
             return
         if server_args.component_paths.get("transformer"):
             return
+        source = parse_weight_source(str(model_path), revision=server_args.revision)
+        if source.kind == "huggingface":
+            from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+                snapshot_download,
+            )
+
+            assert source.repo_id is not None
+            # Fetch explicitly: an index-only or distilled snapshot can omit this
+            # entire component, even when the snapshot directory already exists.
+            model_path = snapshot_download(
+                repo_id=source.repo_id,
+                revision=source.revision,
+                allow_patterns=[f"{cls._DEV_TRANSFORMER_SUBFOLDER}/*"],
+            )
         full_path = os.path.join(str(model_path), cls._DEV_TRANSFORMER_SUBFOLDER)
         if not os.path.isdir(full_path):
             raise ValueError(
