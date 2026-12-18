@@ -75,6 +75,34 @@ and can produce a different video for the same seed. Keep `max` for output
 comparisons with the default path; trimming is not a bit-exact optimization.
 It does not reduce the DiT's sequence length or denoising work.
 
+#### Intel Xeon CPU smoke test
+
+Select **XEON** in the command builder. The 14B T2V and I2V requests explicitly
+use the following smaller workload instead of inheriting the large video API
+defaults:
+
+| Checkpoints | Size (width x height) | Frames | Denoising steps | Seed |
+| --- | --- | ---: | ---: | ---: |
+| T2V 14B / I2V 14B 720P | 832x480 | 17 | 20 | 42 |
+
+This is a short **smoke test**, not a production-quality video recipe. Increasing
+resolution, frames or steps increases CPU work; full-size requests can take
+hours. For quality evaluation, increase the steps toward the model default and
+evaluate the resulting video. GPU requests and global model defaults are
+unchanged.
+
+The Xeon 14B server command uses `--vae-config.use-parallel-decode false` as a
+workaround for the Gloo non-contiguous halo-buffer failure tracked in
+SGLANGT-2262. It keeps DiT/encoder tensor parallelism enabled and uses local VAE
+decode. Disabling warmup would only hide the error, not fix request decoding.
+
+For I2V, supply an image path accessible to the server. The output aspect ratio
+follows the input image; `size` bounds the requested pixel area. Use a landscape
+image with the same aspect ratio for a matching output canvas.
+
+Poll the asynchronous video job to completion and download its MP4; a successful
+submission alone does not mean video generation succeeded.
+
 ### 3.3 24 GB NVIDIA GPUs
 
 The 14B DiTs do not fit on a 24 GB card in BF16 (the I2V-14B one is 30.5 GiB), so their weights have to stream from host memory layer by layer. On CUDA, `--performance-mode memory` streams the DiT, text encoder, image encoder and VAE:
