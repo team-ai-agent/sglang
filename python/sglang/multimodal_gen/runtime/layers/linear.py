@@ -442,7 +442,9 @@ def apply_amx_packed_linear(
 
 
 class UnquantizedLinearMethod(LinearMethodBase):
-    """Linear method without quantization."""
+    """Linear method without quantization; FP32 scopes can opt out of CPU packing."""
+
+    use_cpu_amx: bool = True
 
     def create_weights(
         self,
@@ -467,7 +469,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
         set_weight_attrs(weight, extra_weight_attrs)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        if USE_CPU_AMX:
+        if USE_CPU_AMX and self.use_cpu_amx:
             _amx_process_weight_after_loading(layer, ["weight"])
 
     def apply(
