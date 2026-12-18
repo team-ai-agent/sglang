@@ -4052,6 +4052,12 @@ def configure_layerwise_offload_modules(
     Returns a list of component names of modules configured to be layerwise-offload
     """
 
+    if current_platform.is_cpu():
+        logger.info(
+            "Skipping layerwise offload on CPU: weights are already in host memory."
+        )
+        return []
+
     # components which has already been configured to be layerwise-offload
     configured_component_names: list[str] = []
     configured_module_ids: set[int] = set()

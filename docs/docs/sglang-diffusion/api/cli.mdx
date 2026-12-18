@@ -507,6 +507,10 @@ breakable CUDA graphs are not supported.
 
 Use layerwise offload when a component does not fit comfortably in GPU memory. The compatibility options `--dit-layerwise-offload` and `--layerwise-offload-components` remain available (`--layerwise-offload-modules` is an alias), while new deployments can select the mode directly:
 
+On CPU, layerwise offload is skipped because weights are already in host memory.
+You can keep these options in shared CPU/GPU launch commands; CPU components
+remain resident without creating offload managers or pinning weights.
+
 ```bash Command
 sglang generate \
   --model-path Wan-AI/Wan2.2-T2V-A14B-Diffusers \
