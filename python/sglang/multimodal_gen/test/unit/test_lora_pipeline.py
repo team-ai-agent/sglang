@@ -17,11 +17,15 @@ from sglang.multimodal_gen.runtime.distributed import group_coordinator, paralle
 from sglang.multimodal_gen.runtime.layers.linear import ReplicatedLinear
 from sglang.multimodal_gen.runtime.layers.lora.linear import (
     BaseLayerWithLoRA,
+    LinearWithLoRA,
     wrap_with_lora_layer,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.fp8 import Fp8Config
 from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
 from sglang.multimodal_gen.runtime.observability.metrics import DiffusionMetrics
+from sglang.multimodal_gen.runtime.pipelines.ltx_2_pipeline import (
+    LTX2TwoStageHQPipeline,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.lora.lora_merge_cache import (
     LoraMergeCache,
 )
@@ -465,6 +469,129 @@ def test_amx_lora_pipeline_rejects_explicit_merge(amx_lora_pipeline):
         actual, _ = layer(x)
     expected = F.linear(x, dense) + 0.5 * F.linear(F.linear(x, a), b)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def _make_ltx_hq_pipeline(pipeline, *, user_lora=False):
+    hq = object.__new__(LTX2TwoStageHQPipeline)
+    hq.__dict__.update(pipeline.__dict__)
+    hq.memory_usages = {}
+    hq.server_args.pipeline_config = SimpleNamespace(
+        vae_config=SimpleNamespace(arch_config=SimpleNamespace(ltx_variant="ltx_2_3"))
+    )
+    hq._ltx2_residency = SimpleNamespace(
+        mode="original", enter_phase=lambda phase: False
+    )
+    hq._distilled_lora_path = "/adapter"
+    hq._stage1_lora_path = "/adapter" if user_lora else None
+    hq._stage1_lora_scale = 0.75
+    hq._active_lora_signature = None
+    hq._use_premerged_stage2_transformer = False
+    hq.auto_merge_rounding_loss = {}
+    for nickname in (
+        "ltx2_stage1_base",
+        "ltx2_stage1_distilled",
+        "ltx2_stage2_distilled",
+    ):
+        hq.lora_adapters[nickname] = hq.lora_adapters["adapter"]
+        hq.loaded_adapter_paths[nickname] = "/adapter"
+        hq.loaded_adapter_alphas[nickname] = None
+    return hq
+
+
+@pytest.mark.parametrize("user_lora", [False, True])
+def test_amx_ltx_hq_switches_full_stage_strengths(amx_lora_pipeline, user_lora):
+    pipeline, layer, dense, a, b = amx_lora_pipeline
+    pipeline = _make_ltx_hq_pipeline(pipeline, user_lora=user_lora)
+    packed = layer.weight.detach().clone()
+    x = torch.eye(32, dtype=dense.dtype)
+    baseline = F.linear(x, dense)
+    delta = F.linear(F.linear(x, a), b)
+    with torch.compiler.set_stance("force_eager"), torch.inference_mode():
+        pipeline._maybe_merge_stage1_distilled_into_base(pipeline.server_args)
+        assert not pipeline._stage1_distilled_in_base
+        assert pipeline._stage1_distilled_base_strength is None
+        for phase, strength, extra in (
+            ("stage1", 0.25, {}),
+            ("stage2", 0.5, {}),
+            ("stage1", 0.25, {}),
+            ("stage1", 0.375, {"ltx2_distilled_lora_strength_stage_1": 0.375}),
+            ("stage2", 0.5, {}),
+        ):
+            pipeline.switch_lora_phase(phase, SimpleNamespace(extra=extra))
+            actual, _ = layer(x)
+            expected_strength = strength + (0.75 if user_lora else 0.0)
+            torch.testing.assert_close(
+                actual, baseline + expected_strength * delta, rtol=0, atol=0
+            )
+            assert not layer.merged
+            assert not pipeline.is_lora_merged["transformer"]
+            torch.testing.assert_close(layer.weight, packed, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("user_lora", [False, True])
+def test_dense_ltx_hq_preserves_merge_and_stage_strengths(user_lora):
+    layer = LinearWithLoRA(torch.nn.Linear(2, 2, bias=False))
+    pipeline = _make_ltx_hq_pipeline(_make_pipeline(layer), user_lora=user_lora)
+    pipeline._temporarily_disable_offload = lambda *args, **kwargs: nullcontext([])
+    x = torch.eye(2)
+    baseline = F.linear(x, layer.weight.detach().clone())
+    delta = torch.ones(2, 2)
+    with torch.inference_mode():
+        pipeline._maybe_merge_stage1_distilled_into_base(pipeline.server_args)
+        assert pipeline._stage1_distilled_in_base is not user_lora
+        for phase, strength, extra in (
+            ("stage1", 0.25, {}),
+            ("stage2", 0.5, {}),
+            ("stage1", 0.25, {}),
+            ("stage1", 0.375, {"ltx2_distilled_lora_strength_stage_1": 0.375}),
+            ("stage2", 0.5, {}),
+        ):
+            pipeline.switch_lora_phase(phase, SimpleNamespace(extra=extra))
+            expected_strength = strength + (0.75 if user_lora else 0.0)
+            torch.testing.assert_close(layer(x), baseline + expected_strength * delta)
+        assert not pipeline._stage1_distilled_in_base
+
+
+def test_ltx_hq_does_not_commit_dynamic_rounding_fallback(monkeypatch):
+    layer = LinearWithLoRA(torch.nn.Linear(2, 2, bias=False))
+    pipeline = _make_ltx_hq_pipeline(_make_pipeline(layer))
+    pipeline._temporarily_disable_offload = lambda *args, **kwargs: nullcontext([])
+    monkeypatch.setattr(
+        pipeline, "_auto_merge_rounds_away", lambda *args, **kwargs: True
+    )
+    original = layer.weight.detach().clone()
+    with torch.inference_mode():
+        pipeline._maybe_merge_stage1_distilled_into_base(pipeline.server_args)
+    assert not pipeline._stage1_distilled_in_base
+    assert pipeline._stage1_distilled_base_strength is None
+    assert not layer.disable_lora
+    torch.testing.assert_close(layer.weight, original, rtol=0, atol=0)
+
+
+def test_amx_ltx_hq_resident_stage2_keeps_dynamic_adapter(
+    amx_lora_pipeline, monkeypatch
+):
+    pipeline, layer, dense, a, b = amx_lora_pipeline
+    pipeline = _make_ltx_hq_pipeline(pipeline)
+    pipeline._ltx2_residency.mode = "resident"
+    pipeline.lora_layers = {}
+    pipeline.lora_layers_transformer_2 = {"linear": layer}
+    pipeline._resolve_component_path = lambda *args: "/transformer"
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.pipelines.ltx_2_pipeline."
+        "PipelineComponentLoader.load_component",
+        lambda **kwargs: (torch.nn.Module(), 0.0),
+    )
+    packed = layer.weight.detach().clone()
+    x = torch.eye(32, dtype=dense.dtype)
+    with torch.compiler.set_stance("force_eager"), torch.inference_mode():
+        pipeline._initialize_premerged_stage2_transformer(pipeline.server_args)
+        actual, _ = layer(x)
+    torch.testing.assert_close(
+        actual, F.linear(x, dense) + 0.5 * F.linear(F.linear(x, a), b), rtol=0, atol=0
+    )
+    assert not pipeline.is_lora_merged["transformer_2"]
+    torch.testing.assert_close(layer.weight, packed, rtol=0, atol=0)
 
 
 def test_amx_ineligible_dense_layer_still_merges_and_unmerges(monkeypatch):
