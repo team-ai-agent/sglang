@@ -11,7 +11,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Shared helpers used by config, tokenizer, and processor modules."""
+"""Shared helpers used by config, tokenizer, and processor modules.
+
+Gemma4 Unified uses the native Transformers config: its derived vision/audio
+dimensions can be absent from checkpoint JSON, including QAT exports.
+"""
 
 import os
 from pathlib import Path
@@ -302,12 +306,9 @@ except ImportError:
 
 
 try:
-    from transformers import Gemma4Config as _HFGemma4Config
+    from transformers import Gemma4UnifiedConfig as _HFGemma4UnifiedConfig
 
-    class _Gemma4UnifiedConfigAlias(_HFGemma4Config):
-        model_type = "gemma4_unified"
-
-    _CONFIG_REGISTRY["gemma4_unified"] = _Gemma4UnifiedConfigAlias
+    _CONFIG_REGISTRY["gemma4_unified"] = _HFGemma4UnifiedConfig
 except ImportError:
     pass
 
