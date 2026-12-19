@@ -43,6 +43,10 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.fractional_q4 import (
+    FractionalQ4Config,
+    dequantize_ptq_vision_weights,
+)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils.common import add_prefix
@@ -114,6 +118,10 @@ _VENDOR_TO_SGLANG = WeightsMapper(
         "self_attn.gate_proj": "self_attn.output_gate_proj",
     },
 )
+
+
+def _is_vision_weight(name: str) -> bool:
+    return any(fragment in name for fragment in _VISION_NAME_FRAGMENTS)
 
 
 def _vendor_weight_name(name: str) -> str:
@@ -984,13 +992,20 @@ class MuseGlimmerForCausalLM(nn.Module):
         params_dict = dict(self.named_parameters())
         loaded = 0
 
+        if self.builds_vision_tower and isinstance(
+            self.quant_config, FractionalQ4Config
+        ):
+            weights = dequantize_ptq_vision_weights(
+                weights,
+                is_vision_weight=_is_vision_weight,
+                dtype=self.vision_tower.dtype,
+            )
+
         for name, loaded_weight in weights:
             # SGLang derives RoPE itself; the checkpoint ships a cached freqs buffer.
             if "rotary_emb.freqs" in name or "rotary_emb.inv_freq" in name:
                 continue
-            if not self.builds_vision_tower and any(
-                fragment in name for fragment in _VISION_NAME_FRAGMENTS
-            ):
+            if not self.builds_vision_tower and _is_vision_weight(name):
                 continue
 
             if self.checkpoint_uses_vendor_names:
@@ -1063,21 +1078,26 @@ class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
                 "MuseGlimmerForConditionalGeneration needs a vision_config; a checkpoint "
                 "with no vision tower should declare MuseGlimmerForCausalLM instead."
             )
+        # fractional_q4 covers the language model only; load_weights
+        # dequantizes the vision encoder's own PTQ formats to bf16.
+        vision_quant_config = (
+            None if isinstance(quant_config, FractionalQ4Config) else quant_config
+        )
         self.vision_tower = MuseGlimmerVisionModel(
             config.vision_config,
-            quant_config=quant_config,
+            quant_config=vision_quant_config,
             prefix=add_prefix("vision_tower", prefix),
         )
         self.vision_adapter = MuseGlimmerVisionAdapter(
             config,
-            quant_config=quant_config,
+            quant_config=vision_quant_config,
             prefix=add_prefix("vision_adapter", prefix),
         )
         self.vision_projection = ReplicatedLinear(
             config.projector_hidden_size,
             config.hidden_size,
             bias=False,
-            quant_config=quant_config,
+            quant_config=vision_quant_config,
             prefix=add_prefix("vision_projection", prefix),
         )
         self.perception_emb_norm = RMSNorm(

@@ -11,7 +11,7 @@ on the per-group activation sums (see ``FractionalQ4Weight``).
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 import msgspec
 import torch
@@ -90,7 +90,11 @@ def _create_linear_kernel(group_size: int):
 
 
 class FractionalQ4Config(QuantizationConfig):
-    """Muse Glimmer ``fractional_q4`` checkpoints (language model only)."""
+    """Muse Glimmer ``fractional_q4`` checkpoints (language model only).
+
+    The checkpoint's vision encoder uses separate PTQ formats; the model builds
+    it unquantized and folds those tensors with ``dequantize_ptq_vision_weights``.
+    """
 
     def __init__(self, group_size: int) -> None:
         super().__init__()
@@ -243,3 +247,84 @@ class FractionalQ4EmbeddingMethod(FractionalQ4LinearMethod):
             layer.fractional_q4_dtype,
         )
         return rows.view(*input_.shape, rows.shape[-1])
+
+
+# ===== Vision encoder PTQ formats (dequantized at load time) =====
+
+_PACKED = "weight_packed"
+_SCALE = "weight_scale"
+_MIN = "weight_min"
+_WEIGHT = "weight"
+
+
+def _dequantize_int4_affine(
+    weight_packed: torch.Tensor, scale: torch.Tensor, minimum: torch.Tensor
+) -> torch.Tensor:
+    # GGUF Q4_1 semantics: w = q * scale + min.
+    codes = unpack_uint4(weight_packed).float()
+    n, k = codes.shape
+    groups = scale.shape[-1]
+    weight = (
+        codes.view(n, groups, k // groups) * scale.float()[..., None]
+        + minimum.float()[..., None]
+    )
+    return weight.view(n, k)
+
+
+def _dequantize_int8_symmetric(
+    weight: torch.Tensor, scale: torch.Tensor
+) -> torch.Tensor:
+    # GGUF Q8_0 semantics: w = q * scale.
+    n, k = weight.shape
+    groups = scale.shape[-1]
+    return (
+        weight.float().view(n, groups, k // groups) * scale.float()[..., None]
+    ).view(n, k)
+
+
+def _try_fold_ptq_weight(
+    parts: Dict[str, torch.Tensor], dtype: torch.dtype
+) -> Optional[torch.Tensor]:
+    if _PACKED in parts:
+        if _SCALE in parts and _MIN in parts:
+            return _dequantize_int4_affine(
+                parts[_PACKED], parts[_SCALE], parts[_MIN]
+            ).to(dtype)
+        return None
+    if _WEIGHT in parts and _SCALE in parts:
+        return _dequantize_int8_symmetric(parts[_WEIGHT], parts[_SCALE]).to(dtype)
+    return None
+
+
+def dequantize_ptq_vision_weights(
+    weights: Iterable[Tuple[str, torch.Tensor]],
+    is_vision_weight,
+    dtype: torch.dtype,
+) -> Iterator[Tuple[str, torch.Tensor]]:
+    """Fold int4-affine (``weight_packed/scale/min``) and int8-symmetric
+    (int8 ``weight`` + ``weight_scale``) vision tensors into ``<module>.weight``.
+
+    Other tensors pass through untouched; a module whose parts never complete
+    raises at the end of the stream.
+    """
+    pending: Dict[str, Dict[str, torch.Tensor]] = {}
+    for name, tensor in weights:
+        module, _, leaf = name.rpartition(".")
+        is_quant_leaf = leaf in (_PACKED, _SCALE, _MIN) or (
+            leaf == _WEIGHT and tensor.dtype == torch.int8
+        )
+        if not (is_quant_leaf and is_vision_weight(name)):
+            yield name, tensor
+            continue
+        parts = pending.setdefault(module, {})
+        parts[leaf] = tensor
+        folded = _try_fold_ptq_weight(parts, dtype)
+        if folded is not None:
+            del pending[module]
+            yield f"{module}.{_WEIGHT}", folded
+    if pending:
+        raise ValueError(
+            "Incomplete quantized vision weights for modules: "
+            f"{sorted(pending)[:4]} (parts: "
+            f"{[sorted(p) for p in list(pending.values())[:4]]})."
+        )
