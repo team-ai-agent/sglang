@@ -202,16 +202,31 @@ class MuseGlimmerAttention(nn.Module):
         self.use_qk_norm = config.use_qk_norm
         self.use_output_gate = config.use_attn_output_gate
 
-        # Split q/k/v; one module holds one quant format.
-        self.unfused_qkv = quant_config is not None
-        if self.unfused_qkv:
-            if self.total_num_kv_heads < tp_size:
-                raise ValueError(
-                    "Muse Glimmer unfused q/k/v needs num_key_value_heads >= tp_size "
-                    f"(got {self.total_num_kv_heads} kv heads, tp_size={tp_size}); "
-                    "the KV-head replication QKVParallelLinear does is not "
-                    "reproduced here."
-                )
+        # Split q/k/v; one module holds one quant format. fractional_q4 uses one
+        # format for all of them, so q/k/v and the output gate run as one GEMM.
+        self.merged_qkv_gate = isinstance(quant_config, FractionalQ4Config)
+        self.unfused_qkv = quant_config is not None and not self.merged_qkv_gate
+        if quant_config is not None and self.total_num_kv_heads < tp_size:
+            raise ValueError(
+                "Muse Glimmer quantized q/k/v needs num_key_value_heads >= tp_size "
+                f"(got {self.total_num_kv_heads} kv heads, tp_size={tp_size}); "
+                "the KV-head replication QKVParallelLinear does is not "
+                "reproduced here."
+            )
+        if self.merged_qkv_gate:
+            num_gates = 1 if self.use_output_gate else 0
+            self.qkv_gate_split = [self.q_size, self.kv_size, self.kv_size]
+            self.qkv_gate_split += [self.q_size] * num_gates
+            q_total = self.total_num_heads * self.head_dim
+            kv_total = self.total_num_kv_heads * self.head_dim
+            self.qkv_gate_proj = MergedColumnParallelLinear(
+                config.hidden_size,
+                [q_total, kv_total, kv_total] + [q_total] * num_gates,
+                bias=False,
+                quant_config=quant_config,
+                prefix=add_prefix("qkv_gate_proj", prefix),
+            )
+        elif self.unfused_qkv:
             self.q_proj = ColumnParallelLinear(
                 config.hidden_size,
                 self.total_num_heads * self.head_dim,
@@ -250,7 +265,7 @@ class MuseGlimmerAttention(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("o_proj", prefix),
         )
-        if self.use_output_gate:
+        if self.use_output_gate and not self.merged_qkv_gate:
             self.output_gate_proj = ColumnParallelLinear(
                 config.hidden_size,
                 self.total_num_heads * self.head_dim,
@@ -301,7 +316,12 @@ class MuseGlimmerAttention(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
-        if self.unfused_qkv:
+        gate = None
+        if self.merged_qkv_gate:
+            qkv_gate, _ = self.qkv_gate_proj(hidden_states)
+            q, k, v, *gate_part = qkv_gate.split(self.qkv_gate_split, dim=-1)
+            gate = gate_part[0] if gate_part else None
+        elif self.unfused_qkv:
             q, _ = self.q_proj(hidden_states)
             k, _ = self.k_proj(hidden_states)
             v, _ = self.v_proj(hidden_states)
@@ -324,7 +344,8 @@ class MuseGlimmerAttention(nn.Module):
         attn_out = self.attn(q, k, v, forward_batch)
 
         if self.use_output_gate:
-            gate, _ = self.output_gate_proj(hidden_states)
+            if gate is None:
+                gate, _ = self.output_gate_proj(hidden_states)
             if _is_cuda or _is_cpu:
                 attn_out = fused_sigmoid_mul(attn_out, gate, inplace=True)
             else:
@@ -902,6 +923,7 @@ class MuseGlimmerVisionAdapter(nn.Module):
 class MuseGlimmerForCausalLM(nn.Module):
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+        "qkv_gate_proj": ["q_proj", "k_proj", "v_proj", "output_gate_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
     }
 
@@ -986,6 +1008,10 @@ class MuseGlimmerForCausalLM(nn.Module):
             ("qkv_proj", "q_proj", "q"),
             ("qkv_proj", "k_proj", "k"),
             ("qkv_proj", "v_proj", "v"),
+            ("qkv_gate_proj", "q_proj", 0),
+            ("qkv_gate_proj", "k_proj", 1),
+            ("qkv_gate_proj", "v_proj", 2),
+            ("qkv_gate_proj", "output_gate_proj", 3),
             ("gate_up_proj", "gate_proj", 0),
             ("gate_up_proj", "up_proj", 1),
         ]
@@ -1027,7 +1053,7 @@ class MuseGlimmerForCausalLM(nn.Module):
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 if weight_name not in name:
                     continue
-                if "output_gate_proj" in name:
+                if weight_name == "gate_proj" and "output_gate_proj" in name:
                     continue
                 mapped = name.replace(weight_name, param_name)
                 if mapped not in params_dict:

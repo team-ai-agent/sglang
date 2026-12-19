@@ -547,7 +547,7 @@ export const config = {
         "--port {{PORT}}",
       ],
     },
-    // TP 2 is the largest working TP: the unfused q/k/v path needs kv heads (2) >= tp.
+    // TP 2 is the largest working TP: the quantized q/k/v path needs kv heads (2) >= tp.
     // XPU leaves the decode graph off by default; capturing it cuts bs=1 TPOT 100 -> 28 ms.
     // The 1M context makes the default 2048-request req_to_token table ~8.6 GB per GPU,
     // so cap running requests. 0.8 left too little headroom for image prefill at 64
