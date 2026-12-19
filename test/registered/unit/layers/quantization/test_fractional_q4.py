@@ -238,16 +238,17 @@ class TestFractionalQ4IntelAMX(CustomTestCase):
         weight = dequantize_fractional_q4(
             packed, scale, offset, GROUP_SIZE, torch.float32
         )
-        inputs = [torch.randn(m, k, dtype=torch.bfloat16) for m in (1, 5, 64)]
-        expected = [x.float() @ weight.t() for x in inputs]
-
         amx = FractionalQ4IntelAMXLinearKernel(GROUP_SIZE)
         amx.process_weights_after_loading(layer)
-        for x, ref in zip(inputs, expected):
-            got = amx.apply(layer, x, None).float()
-            # Per-token int8 activations bound the error to ~1% of the output scale.
-            err = (got - ref).abs().max() / ref.abs().max()
-            self.assertLess(err.item(), 2e-2, f"M={x.shape[0]}")
+        # bf16 takes the AVX512 quantize + group-sum row pass, fp16 the scalar one.
+        for dtype in (torch.bfloat16, torch.float16):
+            for m in (1, 5, 64):
+                x = torch.randn(m, k, dtype=dtype)
+                ref = x.float() @ weight.t()
+                got = amx.apply(layer, x, None).float()
+                # Per-token int8 activations bound the error to ~1% of the output scale.
+                err = (got - ref).abs().max() / ref.abs().max()
+                self.assertLess(err.item(), 2e-2, f"M={m} dtype={dtype}")
 
 
 if __name__ == "__main__":

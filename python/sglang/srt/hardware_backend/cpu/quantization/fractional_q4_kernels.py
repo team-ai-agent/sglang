@@ -17,6 +17,26 @@ __all__ = ["FractionalQ4IntelAMXLinearKernel"]
 _AWQ_PACK_ORDER = (0, 2, 4, 6, 1, 3, 5, 7)
 
 
+def _check_int4_mm_takes_residual() -> None:
+    import sgl_kernel  # noqa: F401  (registers torch.ops.sgl_kernel)
+
+    schema = torch.ops.sgl_kernel.int4_scaled_mm_cpu.default._schema
+    if not any(arg.name == "w_residual" for arg in schema.arguments):
+        raise NotImplementedError(
+            "fractional_q4 on Xeon needs int4_scaled_mm_cpu with the w_residual "
+            "argument; rebuild sglang-kernel-cpu from this source tree."
+        )
+
+
+def _block_like_scales(
+    per_group: torch.Tensor, blocked_scales: torch.Tensor
+) -> torch.Tensor:
+    """``[N, G]`` -> the ``[N // block_n, G, block_n]`` layout of the prepacked scales."""
+    n, groups = per_group.shape
+    block_n = blocked_scales.shape[-1]
+    return per_group.view(n // block_n, block_n, groups).permute(0, 2, 1).contiguous()
+
+
 def _pack_awq_int32(codes: torch.Tensor) -> torch.Tensor:
     """``[rows, cols]`` uint4 codes -> AutoAWQ ``[rows, cols // 8]`` int32."""
     rows, cols = codes.shape
@@ -28,9 +48,11 @@ def _pack_awq_int32(codes: torch.Tensor) -> torch.Tensor:
 
 class FractionalQ4IntelAMXLinearKernel:
     """W4A8: per-token int8 activations (the checkpoint's QAT recipe) against
-    the integer-zero-point part, plus the fp32 fractional residual."""
+    the integer-zero-point part; the GEMM epilogue adds the fractional residual
+    on the int8 activation group sums."""
 
     def __init__(self, group_size: int):
+        _check_int4_mm_takes_residual()
         self.group_size = group_size
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
@@ -54,9 +76,9 @@ class FractionalQ4IntelAMXLinearKernel:
             "weight_zero_point", torch.nn.Parameter(qzeros, requires_grad=False)
         )
         layer.register_parameter(
-            "residual_scale_t",
+            "weight_residual",
             torch.nn.Parameter(
-                weight.residual_scale.t().contiguous(), requires_grad=False
+                _block_like_scales(weight.residual_scale, scales), requires_grad=False
             ),
         )
         layer.use_intel_amx_backend = True
@@ -73,12 +95,8 @@ class FractionalQ4IntelAMXLinearKernel:
             layer.weight_zero_point,
             layer.weight_scale,
             None,
+            layer.weight_residual,
         )
-        m, k = x.shape
-        group_sums = x.reshape(m, k // self.group_size, self.group_size).sum(
-            dim=-1, dtype=torch.float32
-        )
-        out = torch.addmm(out.float(), group_sums, layer.residual_scale_t).to(out.dtype)
         if bias is not None:
             out = out + bias
         return out
