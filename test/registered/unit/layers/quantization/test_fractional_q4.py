@@ -2,9 +2,14 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
+from sglang.srt.hardware_backend.xpu.quantization.int4pack_utils import (
+    unpack_awq_to_codes,
+)
+from sglang.srt.layers.quantization import fractional_q4
 from sglang.srt.layers.quantization.fractional_q4 import (
     FractionalQ4Config,
     FractionalQ4EmbeddingMethod,
@@ -13,6 +18,7 @@ from sglang.srt.layers.quantization.fractional_q4 import (
     dequantize_fractional_q4,
     dequantize_ptq_vision_weights,
 )
+from sglang.srt.utils import cpu_has_amx_support
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -96,8 +102,21 @@ class TestFractionalQ4Math(CustomTestCase):
 
     def test_unsupported_platform_raises(self):
         # No dequantize-and-matmul fallback: only the platform int4 kernels run fractional_q4.
-        with self.assertRaises(NotImplementedError):
-            FractionalQ4LinearMethod(FractionalQ4Config(GROUP_SIZE))
+        with mock.patch.object(fractional_q4, "is_cpu", return_value=False):
+            with self.assertRaises(NotImplementedError):
+                FractionalQ4LinearMethod(FractionalQ4Config(GROUP_SIZE))
+
+    def test_awq_repack_round_trips(self):
+        from sglang.srt.hardware_backend.cpu.quantization.fractional_q4_kernels import (
+            _pack_awq_int32,
+        )
+
+        codes_t = self.codes.t().contiguous()  # [K, N]
+        packed = _pack_awq_int32(codes_t)
+        self.assertEqual(packed.dtype, torch.int32)
+        torch.testing.assert_close(
+            unpack_awq_to_codes(packed, codes_t.shape[0]), codes_t, rtol=0, atol=0
+        )
 
     def test_embedding_rows_match_dequantized_table(self):
         method = FractionalQ4EmbeddingMethod(FractionalQ4Config(GROUP_SIZE))
@@ -185,6 +204,50 @@ class TestPtqVisionWeights(CustomTestCase):
                     dtype=torch.bfloat16,
                 )
             )
+
+
+def _amx_kernel_available() -> bool:
+    try:
+        import sgl_kernel  # noqa: F401
+    except ImportError:
+        return False
+    return cpu_has_amx_support()
+
+
+@unittest.skipUnless(_amx_kernel_available(), "needs sgl_kernel CPU with AMX")
+class TestFractionalQ4IntelAMX(CustomTestCase):
+    def test_matches_reference_within_int8_activation_error(self):
+        from sglang.srt.hardware_backend.cpu.quantization.fractional_q4_kernels import (
+            FractionalQ4IntelAMXLinearKernel,
+        )
+
+        torch.manual_seed(0)
+        n, k = 96, 3 * GROUP_SIZE
+        packed, scale, offset, _ = _quantize_like_checkpoint(
+            torch.randn(n, k) * 0.05, GROUP_SIZE
+        )
+        layer = torch.nn.Module()
+        for name, value in (
+            ("weight_packed", packed),
+            ("weight_scale", scale),
+            ("weight_offset", offset),
+        ):
+            layer.register_parameter(
+                name, torch.nn.Parameter(value.clone(), requires_grad=False)
+            )
+        weight = dequantize_fractional_q4(
+            packed, scale, offset, GROUP_SIZE, torch.float32
+        )
+        inputs = [torch.randn(m, k, dtype=torch.bfloat16) for m in (1, 5, 64)]
+        expected = [x.float() @ weight.t() for x in inputs]
+
+        amx = FractionalQ4IntelAMXLinearKernel(GROUP_SIZE)
+        amx.process_weights_after_loading(layer)
+        for x, ref in zip(inputs, expected):
+            got = amx.apply(layer, x, None).float()
+            # Per-token int8 activations bound the error to ~1% of the output scale.
+            err = (got - ref).abs().max() / ref.abs().max()
+            self.assertLess(err.item(), 2e-2, f"M={x.shape[0]}")
 
 
 if __name__ == "__main__":
