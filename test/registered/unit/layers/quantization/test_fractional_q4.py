@@ -2,6 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
@@ -96,8 +97,9 @@ class TestFractionalQ4Math(CustomTestCase):
 
     def test_unsupported_platform_raises(self):
         # No dequantize-and-matmul fallback: only the platform int4 kernels run fractional_q4.
-        with self.assertRaises(NotImplementedError):
-            FractionalQ4LinearMethod(FractionalQ4Config(GROUP_SIZE))
+        with mock.patch.object(fractional_q4, "is_xpu", return_value=False):
+            with self.assertRaises(NotImplementedError):
+                FractionalQ4LinearMethod(FractionalQ4Config(GROUP_SIZE))
 
     def test_embedding_rows_match_dequantized_table(self):
         method = FractionalQ4EmbeddingMethod(FractionalQ4Config(GROUP_SIZE))

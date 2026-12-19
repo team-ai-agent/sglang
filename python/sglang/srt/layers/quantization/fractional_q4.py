@@ -22,6 +22,7 @@ from sglang.srt.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
 )
+from sglang.srt.utils import is_xpu
 
 # Two uint4 codes per byte: low nibble holds the even input column.
 _CODES_PER_BYTE = 2
@@ -84,6 +85,12 @@ class FractionalQ4Weight(msgspec.Struct, frozen=True):
 
 
 def _create_linear_kernel(group_size: int):
+    if is_xpu():
+        from sglang.srt.hardware_backend.xpu.quantization.fractional_q4_kernels import (
+            FractionalQ4XPULinearKernel,
+        )
+
+        return FractionalQ4XPULinearKernel(group_size)
     raise NotImplementedError(
         "fractional_q4 has kernels for Intel Xeon with AMX and Intel XPU only."
     )
