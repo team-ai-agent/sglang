@@ -102,7 +102,10 @@ class TestFractionalQ4Math(CustomTestCase):
 
     def test_unsupported_platform_raises(self):
         # No dequantize-and-matmul fallback: only the platform int4 kernels run fractional_q4.
-        with mock.patch.object(fractional_q4, "is_cpu", return_value=False):
+        with (
+            mock.patch.object(fractional_q4, "is_cpu", return_value=False),
+            mock.patch.object(fractional_q4, "is_xpu", return_value=False),
+        ):
             with self.assertRaises(NotImplementedError):
                 FractionalQ4LinearMethod(FractionalQ4Config(GROUP_SIZE))
 
