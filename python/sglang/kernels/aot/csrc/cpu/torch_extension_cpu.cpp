@@ -386,8 +386,15 @@ at::Tensor int8_scaled_mm_with_quant(
 
 #if !defined(SGLANG_CPU_ARM64_SKIP_X86_ONLY_OPS)
 // int4 gemm
+// w_residual: optional fp32 per-group weight offset, laid out like w_scales; added as
+// scale_a * sum(int8 activations over the group) * w_residual.
 at::Tensor int4_scaled_mm_cpu(
-    at::Tensor& x, at::Tensor& w, at::Tensor& w_zeros, at::Tensor& w_scales, std::optional<at::Tensor> bias);
+    at::Tensor& x,
+    at::Tensor& w,
+    at::Tensor& w_zeros,
+    at::Tensor& w_scales,
+    std::optional<at::Tensor> bias,
+    std::optional<at::Tensor> w_residual);
 
 // weight prepack for int4 weights
 std::tuple<at::Tensor, at::Tensor, at::Tensor> convert_weight_packed_scale_zp(
@@ -980,7 +987,9 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
 
 #if !defined(SGLANG_CPU_ARM64_SKIP_X86_ONLY_OPS)
   // int4 gemm
-  m.def("int4_scaled_mm_cpu(Tensor x, Tensor w, Tensor w_zeros, Tensor w_scales, Tensor? bias) -> Tensor");
+  m.def(
+      "int4_scaled_mm_cpu(Tensor x, Tensor w, Tensor w_zeros, Tensor w_scales, Tensor? bias, Tensor? w_residual=None) "
+      "-> Tensor");
   m.impl("int4_scaled_mm_cpu", torch::kCPU, &int4_scaled_mm_cpu);
 
   // weight prepack for int4 weights

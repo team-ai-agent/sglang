@@ -215,6 +215,111 @@ inline void copy_bias(const float* bias_ptr, float* y_buf, int64_t m) {
   }
 }
 
+// quantize_row_int8 that also writes the per-group sums of the signed int8 values in the same pass.
+template <typename scalar_t>
+inline void quantize_row_int8_group_sums(
+    uint8_t* __restrict__ Aq,
+    float& As,
+    int32_t* __restrict__ group_sums,
+    const scalar_t* __restrict__ A,
+    int64_t K,
+    int64_t group_size,
+    float eps = 1e-7) {
+  float amax = 0.f;
+  for (int64_t k = 0; k < K; ++k) {
+    amax = std::max(amax, std::abs(static_cast<float>(A[k])));
+  }
+  amax = std::max(amax, eps);
+  const float inv_scale = 127 / amax;
+  for (int64_t g = 0; g < K / group_size; ++g) {
+    int32_t sum = 0;
+    for (int64_t k = g * group_size; k < (g + 1) * group_size; ++k) {
+      const int32_t q = static_cast<int32_t>(std::round(static_cast<float>(A[k]) * inv_scale));
+      Aq[k] = static_cast<uint8_t>(q + kActZp);
+      sum += q;
+    }
+    group_sums[g] = sum;
+  }
+  As = amax / 127;
+}
+
+#if defined(CPU_CAPABILITY_AVX512)
+// Same rounding as quantize_row_int8<at::BFloat16>; group_size is a multiple of 32.
+template <>
+inline void quantize_row_int8_group_sums<at::BFloat16>(
+    uint8_t* __restrict__ Aq,
+    float& As,
+    int32_t* __restrict__ group_sums,
+    const at::BFloat16* __restrict__ A,
+    int64_t K,
+    int64_t group_size,
+    float eps) {
+  const __m512 sign_bit = _mm512_set1_ps(-0.0f);
+  const __m512i act_zp = _mm512_set1_epi32(kActZp);
+  __m512 vamax0 = _mm512_setzero_ps();
+  __m512 vamax1 = _mm512_setzero_ps();
+  for (int64_t k = 0; k < K; k += 32) {
+    const __m512i va = _mm512_loadu_si512(A + k);
+    vamax0 = _mm512_max_ps(vamax0, _mm512_andnot_ps(sign_bit, CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(va, 0))));
+    vamax1 = _mm512_max_ps(vamax1, _mm512_andnot_ps(sign_bit, CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(va, 1))));
+  }
+  const float amax = std::max(_mm512_reduce_max_ps(_mm512_max_ps(vamax0, vamax1)), eps);
+  const __m512 vinv_scale = _mm512_set1_ps(127 / amax);
+  for (int64_t g = 0; g < K / group_size; ++g) {
+    __m512i vsum = _mm512_setzero_si512();
+    for (int64_t k = g * group_size; k < (g + 1) * group_size; k += 32) {
+      const __m512i va = _mm512_loadu_si512(A + k);
+      const __m512 va0 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(va, 0)), vinv_scale);
+      const __m512 va1 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(va, 1)), vinv_scale);
+      const __m512i q0 = _mm512_cvtps_epi32(_mm512_roundscale_ps(va0, (_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)));
+      const __m512i q1 = _mm512_cvtps_epi32(_mm512_roundscale_ps(va1, (_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)));
+      vsum = _mm512_add_epi32(vsum, _mm512_add_epi32(q0, q1));
+      const __m128i i0 = _mm512_cvtepi32_epi8(_mm512_add_epi32(q0, act_zp));
+      const __m128i i1 = _mm512_cvtepi32_epi8(_mm512_add_epi32(q1, act_zp));
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(Aq + k), _mm256_set_m128i(i1, i0));
+    }
+    group_sums[g] = _mm512_reduce_add_epi32(vsum);
+  }
+  As = amax / 127;
+}
+#endif
+
+// C[m, n] += scale_a[m] * sum_g act_sums[m, g] * residual[g, n]: the per-group weight offset that
+// the integer zero point cannot express, applied to the int8 activation group sums once per N block.
+template <int64_t N>
+inline void add_act_sum_residual(
+    float* __restrict__ C,
+    const float* __restrict__ residual,
+    const float* __restrict__ scale_a,
+    const int32_t* __restrict__ act_sums,
+    int64_t num_groups,
+    int64_t M,
+    int64_t ldc) {
+  using Vec = at::vec::Vectorized<float>;
+  constexpr int kVecSize = Vec::size();
+  constexpr int kCols = N / kVecSize;
+  static_assert(N % kVecSize == 0, "add_act_sum_residual requires N to be a multiple of Vectorized<float>::size()");
+  for (int64_t m = 0; m < M; ++m) {
+    Vec acc[kCols];
+    for (int c = 0; c < kCols; ++c) {
+      acc[c] = Vec(0.f);
+    }
+    for (int64_t g = 0; g < num_groups; ++g) {
+      const Vec va(static_cast<float>(act_sums[m * num_groups + g]));
+#pragma GCC unroll 4
+      for (int c = 0; c < kCols; ++c) {
+        acc[c] = at::vec::fmadd(va, Vec::loadu(residual + g * N + c * kVecSize), acc[c]);
+      }
+    }
+    const Vec vs(scale_a[m]);
+#pragma GCC unroll 4
+    for (int c = 0; c < kCols; ++c) {
+      float* out = C + m * ldc + c * kVecSize;
+      at::vec::fmadd(acc[c], vs, Vec::loadu(out)).store(out);
+    }
+  }
+}
+
 template <typename out_dtype>
 void _da8w4_linear_impl(
     const uint8_t* __restrict__ input,
@@ -222,6 +327,8 @@ void _da8w4_linear_impl(
     const uint8_t* __restrict__ weight,
     const float* __restrict__ weight_scales,
     const int8_t* __restrict__ weight_qzeros,
+    const float* __restrict__ weight_residual,
+    const int32_t* __restrict__ act_group_sums,
     const float* __restrict__ bias,
     out_dtype* __restrict__ output,
     float* __restrict__ output_temp,
@@ -274,6 +381,16 @@ void _da8w4_linear_impl(
             /*ldc*/ BLOCK_N,
             /*use_brgemm*/ use_brgemm,
             /*do_dequant*/ do_dequant);
+      }
+      if (weight_residual != nullptr) {
+        add_act_sum_residual<BLOCK_N>(
+            /*C*/ C_tmp,
+            /*residual*/ weight_residual + nb * BLOCK_N * num_groups,
+            /*scale_a*/ input_scales + m_start,
+            /*act_sums*/ act_group_sums + m_start * num_groups,
+            /*num_groups*/ num_groups,
+            /*M*/ m_size,
+            /*ldc*/ BLOCK_N);
       }
       for (int64_t m = 0; m < m_size; ++m) {
         copy_stub<out_dtype>(output + (m_start + m) * N + nb * BLOCK_N, C_tmp + m * BLOCK_N, BLOCK_N);
@@ -474,6 +591,7 @@ at::Tensor int4_scaled_mm_cpu_with_quant(
     const at::Tensor& weight_scales,
     const at::Tensor& weight_qzeros,
     const std::optional<at::Tensor>& bias,
+    const std::optional<at::Tensor>& weight_residual,
     at::ScalarType output_dtype) {
   int64_t M_a = input.size(0);
   int64_t K_a = input.size(1);
@@ -483,21 +601,23 @@ at::Tensor int4_scaled_mm_cpu_with_quant(
   TORCH_CHECK(
       st == at::kBFloat16 || st == at::kHalf, "int4_scaled_mm_cpu_with_quant: expect A to be bfloat16 or half.");
 
-  int64_t act_buffer_size = /* act quant */ M_a * K_a + /* act scale */ M_a * sizeof(float);
-  auto act_buffer = at::empty({act_buffer_size}, input.options().dtype(at::kByte));
-  auto Aq_data = act_buffer.data_ptr<uint8_t>();
-  auto As_data = reinterpret_cast<float*>(Aq_data + M_a * K_a);
-
-  auto out_sizes = input.sizes().vec();
-  int64_t N = weight_scales.size(0) * weight_scales.size(-1);
-  out_sizes.back() = N;
-  auto output = at::empty(out_sizes, input.options());
+  const int64_t N = weight_scales.size(0) * weight_scales.size(-1);
+  auto output = at::empty({M_a, N}, input.options());
 
   int64_t Nc = weight.size(0);
   int64_t Kc = weight.size(1);
   int64_t _block_k = K_a / Kc;
   TORCH_CHECK(N == Nc * BLOCK_N, "DA8W4: weight and input shapes mismatch");
   int64_t num_groups = weight_scales.size(1);
+  const int64_t group_size = K_a / num_groups;
+  const bool has_residual = weight_residual.has_value();
+  if (has_residual) {
+    TORCH_CHECK(
+        weight_residual->scalar_type() == at::kFloat && weight_residual->sizes() == weight_scales.sizes() &&
+            weight_residual->is_contiguous(),
+        "DA8W4: weight_residual must be a contiguous fp32 tensor laid out like weight_scales");
+    TORCH_CHECK(group_size % 32 == 0, "DA8W4: weight_residual needs a group size that is a multiple of 32");
+  }
 
   const uint8_t* b_ptr = weight.data_ptr<uint8_t>();
   const float* b_scales_ptr = weight_scales.data_ptr<float>();
@@ -509,18 +629,34 @@ at::Tensor int4_scaled_mm_cpu_with_quant(
   const bool cache_dqB = use_brgemm && (MB > 1);
   const int64_t dqB_size_per_thread =
       cache_dqB ? int64_t(get_cache_blocks<int8_t>(BLOCK_N * K_a)) * BLOCK_N * K_a : _block_k * BLOCK_N;
-  int64_t temp_buffer_size = /* output temp */ num_threads * BLOCK_M * BLOCK_N * sizeof(float) +
-                             /* weight dequant temp */ num_threads * dqB_size_per_thread;
-  auto c_temp_buffer = at::empty({temp_buffer_size}, input.options().dtype(at::kChar));
-  float* c_temp_ptr = reinterpret_cast<float*>(c_temp_buffer.data_ptr<int8_t>());
-  int8_t* dqB_temp_ptr = reinterpret_cast<int8_t*>(c_temp_ptr + num_threads * BLOCK_M * BLOCK_N);
+
+  // One scratch allocation per call, each region 64-byte aligned: int8 activations, their per-row scales,
+  // their per-group sums (read by the residual epilogue), the fp32 output tile, and the dequantized weights.
+  auto align64 = [](int64_t nbytes) { return div_up(nbytes, int64_t(64)) * 64; };
+  const int64_t aq_bytes = align64(M_a * K_a);
+  const int64_t as_bytes = align64(M_a * int64_t(sizeof(float)));
+  const int64_t sums_bytes = has_residual ? align64(M_a * num_groups * int64_t(sizeof(int32_t))) : 0;
+  const int64_t c_temp_bytes = align64(num_threads * BLOCK_M * BLOCK_N * int64_t(sizeof(float)));
+  const int64_t dqB_bytes = num_threads * dqB_size_per_thread;
+  auto scratch =
+      at::empty({aq_bytes + as_bytes + sums_bytes + c_temp_bytes + dqB_bytes}, input.options().dtype(at::kByte));
+  uint8_t* Aq_data = scratch.data_ptr<uint8_t>();
+  float* As_data = reinterpret_cast<float*>(Aq_data + aq_bytes);
+  int32_t* act_group_sums_ptr = has_residual ? reinterpret_cast<int32_t*>(Aq_data + aq_bytes + as_bytes) : nullptr;
+  float* c_temp_ptr = reinterpret_cast<float*>(Aq_data + aq_bytes + as_bytes + sums_bytes);
+  int8_t* dqB_temp_ptr = reinterpret_cast<int8_t*>(Aq_data + aq_bytes + as_bytes + sums_bytes + c_temp_bytes);
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(output_dtype, "int4_scaled_mm_cpu_with_quant", [&] {
     const scalar_t* __restrict__ A_data = input.data_ptr<scalar_t>();
     scalar_t* __restrict__ c_ptr = output.data_ptr<scalar_t>();
     at::parallel_for(0, M_a, 0, [&](int64_t begin, int64_t end) {
       for (int64_t m = begin; m < end; ++m) {
-        quantize_row_int8<scalar_t>(Aq_data + m * K_a, As_data[m], A_data + m * lda, K_a);
+        if (has_residual) {
+          quantize_row_int8_group_sums<scalar_t>(
+              Aq_data + m * K_a, As_data[m], act_group_sums_ptr + m * num_groups, A_data + m * lda, K_a, group_size);
+        } else {
+          quantize_row_int8<scalar_t>(Aq_data + m * K_a, As_data[m], A_data + m * lda, K_a);
+        }
       }
     });
     _da8w4_linear_impl<scalar_t>(
@@ -529,6 +665,8 @@ at::Tensor int4_scaled_mm_cpu_with_quant(
         b_ptr,
         b_scales_ptr,
         b_qzeros_ptr,
+        has_residual ? weight_residual->data_ptr<float>() : nullptr,
+        act_group_sums_ptr,
         bias_ptr,
         c_ptr,
         c_temp_ptr,
@@ -595,6 +733,11 @@ INSTANTIATE_TINYGEMM_TEMPLATE(at::Half);
 
 // int4 gemm dispatch api register
 at::Tensor int4_scaled_mm_cpu(
-    at::Tensor& x, at::Tensor& w, at::Tensor& w_zeros, at::Tensor& w_scales, std::optional<at::Tensor> bias) {
-  return int4_scaled_mm_cpu_with_quant(x, w, w_scales, w_zeros, bias, x.scalar_type());
+    at::Tensor& x,
+    at::Tensor& w,
+    at::Tensor& w_zeros,
+    at::Tensor& w_scales,
+    std::optional<at::Tensor> bias,
+    std::optional<at::Tensor> w_residual) {
+  return int4_scaled_mm_cpu_with_quant(x, w, w_scales, w_zeros, bias, w_residual, x.scalar_type());
 }
