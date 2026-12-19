@@ -20,10 +20,12 @@ _INNER_K_TILES = 8
 
 
 class FractionalQ4XPULinearKernel:
-    """W4A16 against the integer-zero-point part, plus the fp32 residual.
+    """W4A16 against the integer-zero-point part, plus the fractional residual.
 
     The XPU op reads its scales as bf16 whatever their dtype, so the fp16
-    checkpoint scales are rounded to bf16 here.
+    checkpoint scales are rounded to bf16 here. The residual GEMM runs in the
+    activation dtype: its error is the same as an fp32 round trip (the output
+    is rounded to that dtype either way) and it saves two casts per linear.
     """
 
     def __init__(self, group_size: int):
@@ -56,7 +58,8 @@ class FractionalQ4XPULinearKernel:
         layer.register_parameter(
             "residual_scale_t",
             torch.nn.Parameter(
-                weight.residual_scale.t().contiguous(), requires_grad=False
+                weight.residual_scale.t().contiguous().to(layer.fractional_q4_dtype),
+                requires_grad=False,
             ),
         )
 
@@ -74,10 +77,8 @@ class FractionalQ4XPULinearKernel:
             layer.weight_zero_point,
         )
         m, k = x.shape
-        group_sums = x.reshape(m, k // self.group_size, self.group_size).sum(
-            dim=-1, dtype=torch.float32
-        )
-        out = torch.addmm(out.float(), group_sums, layer.residual_scale_t).to(out.dtype)
+        group_sums = x.reshape(m, k // self.group_size, self.group_size).sum(dim=-1)
+        out = torch.addmm(out, group_sums, layer.residual_scale_t)
         if bias is not None:
             out = out + bias
         return out

@@ -383,6 +383,7 @@ class TestXPUFractionalQ4Kernel(CustomTestCase):
         ref = x.float() @ w_ref.t()
 
         layer = _make_layer()
+        layer.fractional_q4_dtype = torch.bfloat16
         for name, value in (
             ("weight_packed", (codes[:, 0::2] | (codes[:, 1::2] << 4)).contiguous()),
             ("weight_scale", scale),
