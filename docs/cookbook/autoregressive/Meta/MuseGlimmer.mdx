@@ -75,6 +75,8 @@ Muse Glimmer is a multimodal reasoning model. You can serve Muse Glimmer in four
 - A ready-to-serve NVFP4 + MXFP8 checkpoint.
 - Three MLX repacks for Apple Silicon.
 
+Muse Glimmer 1.5 also ships an INT4 checkpoint, served on Intel Xeon CPUs and Intel Arc Pro B-Series GPUs (BMG).
+
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -114,6 +116,11 @@ Muse Glimmer is a multimodal reasoning model. You can serve Muse Glimmer in four
       <td style={{padding: "9px 12px"}}><code>RadixArk/Muse-Glimmer-q4k-dynamic-MLX</code></td>
       <td style={{padding: "9px 12px"}}>Text only. Apple Silicon (MLX backend). Same serve recipe as gs128, no measured round yet. See §3.4.</td>
     </tr>
+    <tr>
+      <td style={{padding: "9px 12px"}}><strong>INT4 (1.5)</strong></td>
+      <td style={{padding: "9px 12px"}}><code>meta-models/Muse-Glimmer-1.5-30B-INT4</code></td>
+      <td style={{padding: "9px 12px"}}>Muse Glimmer 1.5. Supports image input. Intel Xeon and BMG. See §2.</td>
+    </tr>
   </tbody>
 </table>
 
@@ -128,6 +135,14 @@ Muse Glimmer is a multimodal reasoning model. You can serve Muse Glimmer in four
 **The DFlash draft.** `meta-models/Muse-Glimmer-30B-assistant` is the vendor's native draft export and serves directly. No conversion needed.
 
 **DFlash with a GGUF target model** needs `--speculative-draft-load-format auto`. Without this flag, the draft model uses the `gguf` load format from the target model. The loader then rejects the draft directory.
+
+**The 1.5 INT4 checkpoint on Intel Xeon and BMG.** `meta-models/Muse-Glimmer-1.5-30B-INT4` stores the language model in `fractional_q4`: asymmetric INT4 with an FP16 scale and an FP16 zero point per 256-column group. SGLang reads it directly. The vision encoder's INT4/INT8 PTQ weights are dequantized to BF16 at load, so image input works. The KV cache is BF16.
+
+- **Xeon** runs the language model on the AMX W4A8 GEMM at `--tp 6` (one rank per NUMA node).
+- **BMG** runs it on the XPU INT4 GEMM at `--tp 2`, the largest TP that works with two KV heads. The BMG cell adds three flags:
+  - `--cuda-graph-backend-decode full` enables the decode graph, which is off by default on XPU.
+  - `--max-running-requests 64` keeps the 1M-token context from reserving an ~8.6 GB request table per GPU.
+  - `--mem-fraction-static 0.7` gives the freed memory to the KV cache (~300k tokens per GPU). It leaves headroom for image prefill: at 0.8, 64 concurrent image requests ran the GPU out of memory.
 
 **Apple Silicon uses an MLX checkpoint, not the GGUF files.** The MLX backend has no GGUF path. Serve one of the three `RadixArk/Muse-Glimmer-*-MLX` artifacts with `SGLANG_USE_MLX=1` (see the Apple Silicon cells in the command panel). All three take the same flags; `q4km-gs128` is the one with a measured round. Keep `--disable-radix-cache` — the windowed KV storage for the sliding-window layers requires it — and set `SGLANG_MLX_CACHE_LIMIT_GB=8` so the MLX buffer cache does not grow the footprint under concurrent load. Speculative decoding is not available on the MLX backend.
 
