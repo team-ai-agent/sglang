@@ -1,10 +1,11 @@
 export const config = {
   modelName: "Muse Glimmer",
 
-  supportedHardware: ["b200", "h200", "rtx5090", "rtxpro6000", "dgx-spark", "mac", "xeon"],
+  supportedHardware: ["b200", "h200", "rtx5090", "rtxpro6000", "dgx-spark", "mac", "xeon", "arc_b"],
 
   hardware: [
     { id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" },
+    { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
     // RTX 5090 and RTX PRO 6000 are Blackwell-generation but not in the shared
     // HARDWARE_CATALOG (consumer/workstation cards, not the datacenter SKUs
     // that catalog covers), so they need a local vendor override here.
@@ -30,10 +31,12 @@ export const config = {
     { id: "mlx-q4",       label: "MLX Q4" },
     { id: "mlx-q4km",     label: "MLX Q4_K_M (gs128)" },
     { id: "mlx-q4k-dyn",  label: "MLX Q4_K (dynamic)" },
+    // Muse Glimmer 1.5 INT4 (fractional_q4 LM + PTQ vision encoder); Intel Xeon and BMG cells only.
+    { id: "int4",         label: "INT4 (1.5)" },
   ],
 
   // No Docker path on Apple Silicon — the MLX backend runs native-only.
-  runModes: (s) => (s.hw === "mac" || s.hw === "xeon" ? ["python"] : ["python", "docker"]),
+  runModes: (s) => (s.hw === "mac" || s.hw === "xeon" || s.hw === "arc_b" ? ["python"] : ["python", "docker"]),
 
   strategies: [
     { id: "standard", label: "Standard" },
@@ -48,7 +51,7 @@ export const config = {
       title: "Modality",
       default: "text",
       // GGUF and every MLX artifact are text-only; no modality choice there.
-      showWhen: (s) => s.hw !== "xeon" && s.quant !== "gguf" && !(s.quant || "").startsWith("mlx-"),
+      showWhen: (s) => s.hw !== "xeon" && s.hw !== "arc_b" && s.quant !== "gguf" && !(s.quant || "").startsWith("mlx-"),
       options: [
         // NVFP4 ships with no vision weights despite config.json declaring
         // vision_config, so "Image + text" only shows for bf16.
@@ -69,6 +72,7 @@ export const config = {
     "default|mlx-q4": "RadixArk/Muse-Glimmer-q4-MLX",
     "default|mlx-q4km": "RadixArk/Muse-Glimmer-q4km-gs128-MLX",
     "default|mlx-q4k-dyn": "RadixArk/Muse-Glimmer-q4k-dynamic-MLX",
+    "default|int4": "meta-models/Muse-Glimmer-1.5-30B-INT4",
   },
 
   placeholders: {
@@ -117,14 +121,14 @@ export const config = {
 
   playgroundFeatures: {
     attention: {
-      showWhen: (base) => base.hw !== "xeon",
+      showWhen: (base) => base.hw !== "xeon" && base.hw !== "arc_b",
       knobs: [
         { id: "tp", label: "TP", values: [null, 1, 2] },
       ],
     },
 
     speculative: {
-      showWhen: (base) => base.hw !== "xeon",
+      showWhen: (base) => base.hw !== "xeon" && base.hw !== "arc_b",
       options: [
         { id: "current", label: "Inherited from base" },
         { id: "off",     label: "Off" },
@@ -523,6 +527,45 @@ export const config = {
         "--tool-call-parser muse",
         "--mem-fraction-static 0.85",
         "--tp 6",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "xeon", variant: "default", quant: "int4", strategy: "standard", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--device cpu",
+        "--disable-overlap-schedule",
+        "--reasoning-parser muse",
+        "--tool-call-parser muse",
+        "--mem-fraction-static 0.85",
+        "--tp 6",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    // TP 2 is the largest working TP: the quantized q/k/v path needs kv heads (2) >= tp.
+    // XPU leaves the decode graph off by default; capturing it cuts bs=1 TPOT 100 -> 28 ms.
+    // The 1M context makes the default 2048-request req_to_token table ~8.6 GB per GPU,
+    // so cap running requests. 0.8 left too little headroom for image prefill at 64
+    // running requests (driver ENOMEM / device lost in 3 of 3 MMMU-Pro vision runs); 0.7 held.
+    {
+      match: { hw: "arc_b", variant: "default", quant: "int4", strategy: "standard", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--reasoning-parser muse",
+        "--tool-call-parser muse",
+        "--cuda-graph-backend-decode full",
+        "--max-running-requests 64",
+        "--mem-fraction-static 0.7",
+        "--tp 2",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
