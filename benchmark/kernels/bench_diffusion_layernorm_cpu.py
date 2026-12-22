@@ -18,8 +18,8 @@ from __future__ import annotations
 import argparse
 import statistics
 import time
-from dataclasses import dataclass
 
+import msgspec
 import torch
 
 from sglang.multimodal_gen.runtime.layers import layernorm
@@ -35,8 +35,7 @@ _DTYPES = {
 }
 
 
-@dataclass(frozen=True)
-class ShapeSpec:
+class ShapeSpec(msgspec.Struct, frozen=True):
     name: str
     batch_size: int
     num_frames: int
