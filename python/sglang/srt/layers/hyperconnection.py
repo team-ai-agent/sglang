@@ -21,11 +21,12 @@ from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_mix_weights_supported,
     weight_cache_key,
 )
-from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu
+from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu, is_xpu
 from sglang.srt.utils.aiter import use_aiter
 
 _use_aiter = use_aiter()
 _is_npu = is_npu()
+_is_xpu = is_xpu()
 _is_hip = is_hip()
 # Past this the fused kernel's one-program-per-branch gate loses to the JIT
 # combine plus a separate norm (41 vs 29 us at 2048 rows on MI355X).
@@ -148,6 +149,16 @@ class GroupedGemmaRMSNorm(nn.Module):
             return grouped_gemma_rmsnorm(
                 x, self.weight, self._jit_group_size, self.variance_epsilon
             )
+        if (
+            _is_xpu
+            and self.group_size is None
+            and x.dtype in (torch.bfloat16, torch.float16)
+        ):
+            # sgl-kernel-xpu fused Gemma RMSNorm; the torch fallback below is
+            # six fp32 kernels (4096 x 4 x 2048: 2.65 -> 0.26 ms, within 1 ulp).
+            from sgl_kernel import gemma_rmsnorm
+
+            return gemma_rmsnorm(x.contiguous(), self.weight, self.variance_epsilon)
         input_dtype = x.dtype
         x_float = x.float()
         if self.group_size is None:

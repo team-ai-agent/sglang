@@ -37,6 +37,7 @@ _XPU_CONFIGS = [
     (64, (16, 4, 2)),
     (float("inf"), (16, 2, 2)),
 ]
+_XPU_PACKED_MAX_PROGRAMS = 63
 
 
 def _get_best_config(total_q: int):
@@ -501,9 +502,61 @@ def sparse_gqa_packed_decode_triton(q, k, v, indices, cu_q, cu_k, kv_lens, scale
     num_kv_heads = k.shape[1]
     group_size = num_q_heads // num_kv_heads
     block_m = max(16, triton.next_power_of_2(group_size))
-    block_n, warps, stages = _get_best_config(total_q)
     out = torch.empty_like(q)
-    _sparse_gqa_chunk_prefill[(1, (cu_q.shape[0] - 1) * num_kv_heads)](
+    num_entries = cu_q.shape[0] - 1
+    # XPU (B70): one launch of >= 64 programs runs ~4x slower when other
+    # kernels are interleaved with it, as they always are in a forward (64
+    # verify rows: 6.3 ms vs 2.4 ms as two 32-row launches). Launch at most
+    # _XPU_PACKED_MAX_PROGRAMS entries at a time; cu_q / cu_k / kv_lens are
+    # sliced per entry and stay absolute, so no host sync is added.
+    chunk = num_entries
+    if _is_xpu and num_entries * num_kv_heads > _XPU_PACKED_MAX_PROGRAMS:
+        pieces = triton.cdiv(num_entries * num_kv_heads, _XPU_PACKED_MAX_PROGRAMS)
+        chunk = triton.cdiv(num_entries, pieces)
+    for first in range(0, num_entries, chunk):
+        last = min(num_entries, first + chunk)
+        _launch_packed_decode(
+            q,
+            k,
+            v,
+            out,
+            indices,
+            cu_q[first : last + 1],
+            cu_k[first : last + 1],
+            kv_lens[first:last],
+            scale,
+            num_entries=last - first,
+            num_kv_heads=num_kv_heads,
+            group_size=group_size,
+            block_m=block_m,
+            head_dim=head_dim,
+            config=_get_best_config(
+                total_q if chunk == num_entries else last - first
+            ),
+        )
+    return out
+
+
+def _launch_packed_decode(
+    q,
+    k,
+    v,
+    out,
+    indices,
+    cu_q,
+    cu_k,
+    kv_lens,
+    scale,
+    *,
+    num_entries,
+    num_kv_heads,
+    group_size,
+    block_m,
+    head_dim,
+    config,
+):
+    block_n, warps, stages = config
+    _sparse_gqa_chunk_prefill[(1, num_entries * num_kv_heads)](
         q,
         k,
         v,
@@ -538,7 +591,6 @@ def sparse_gqa_packed_decode_triton(q, k, v, indices, cu_q, cu_k, kv_lens, scale
         num_warps=warps,
         num_stages=stages,
     )
-    return out
 
 
 @triton.jit
@@ -850,7 +902,10 @@ def sparse_gqa_paged_prefill_triton(
         BLOCK=triton.next_power_of_2(topk),
         num_warps=4,
     )
-    block_m = max(16, triton.next_power_of_2(group_size))
+    # XPU: an 8-head GQA group fills one 8-row DPAS tile; padding it to 16
+    # rows wastes half the MMA (4096-row chunk at 45K context: 50 -> 40 ms,
+    # bit-identical).
+    block_m = max(8 if _is_xpu else 16, triton.next_power_of_2(group_size))
     block_n, warps, stages = _get_best_config(total_q)
     _sparse_gqa_chunk_prefill[(max_q, num_entries * num_kv_heads)](
         q,
