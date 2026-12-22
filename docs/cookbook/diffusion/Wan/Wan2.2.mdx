@@ -71,6 +71,33 @@ Wan2.2 also supports the optional [UMT5 padding trim](/cookbook/diffusion/Wan/Wa
 `bucket` change encoder shapes and can change the generated video for the
 same seed. They do not shorten the DiT's input or denoising work.
 
+#### Intel Xeon CPU smoke test
+
+Select **XEON** in the command builder. The A14B T2V and I2V requests explicitly
+use the following smaller workload instead of inheriting the large video API
+defaults:
+
+| Checkpoints | Size (width x height) | Frames | Denoising steps | Seed |
+| --- | --- | ---: | ---: | ---: |
+| T2V A14B / I2V A14B | 832x480 | 17 | 20 | 42 |
+
+This is a short **smoke test**, not a production-quality video recipe. Full-size
+CPU requests can take hours. For quality evaluation, increase the steps toward
+the model default and evaluate the resulting video. GPU requests, the TI2V 5B
+recipe and global model defaults are unchanged.
+
+The Xeon A14B server command uses `--vae-config.use-parallel-decode false` as a
+workaround for the Gloo non-contiguous halo-buffer failure tracked in
+SGLANGT-2262. It keeps DiT/encoder tensor parallelism enabled and uses local VAE
+decode. Disabling warmup would only hide the error, not fix request decoding.
+
+For I2V, supply an image path accessible to the server. The output aspect ratio
+follows the input image; `size` bounds the requested pixel area. Use a landscape
+image with the same aspect ratio for a matching output canvas.
+
+Poll the asynchronous video job to completion and download its MP4; a successful
+submission alone does not mean video generation succeeded.
+
 ## 4. Model Invocation
 
 ### 4.1 Basic Usage
