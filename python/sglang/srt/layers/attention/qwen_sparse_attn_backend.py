@@ -74,6 +74,7 @@ from sglang.srt.utils import (
     is_sm90_supported,
     is_sm100_supported,
     is_sm120,
+    is_xpu,
 )
 from sglang.srt.utils.aiter import use_aiter
 
@@ -83,6 +84,14 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
+_is_xpu = is_xpu()
+
+
+def _runs_triton_qsa(t: torch.Tensor) -> bool:
+    """QSA sparse attention runs its Triton kernels on CUDA/ROCm and Intel XPU;
+    other devices take the per-row Torch reference."""
+    return t.is_cuda or t.device.type == "xpu"
+
 
 _TRTLLM_SPARSE_PAGE_SIZE = 64
 # FA3 page-table rows are padded to a multiple of this many slots. Any value
@@ -1937,7 +1946,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 q, layer, forward_batch, topk_indices
             )
             return self._pad_extend_output(output, num_output_rows)
-        if _is_npu or not q.is_cuda:
+        if _is_npu or not _runs_triton_qsa(q):
             metadata = self._resolve_metadata(forward_batch)
             if _is_npu and self._uses_block_indices(topk_indices):
                 npu_attention = metadata.npu_attention
@@ -2252,7 +2261,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             if self._kv_shard_pool is None
             else metadata.kv_shard_slot_table
         )
-        if any(prefix_lens) and save_kv_cache and q.is_cuda:
+        if any(prefix_lens) and save_kv_cache and _runs_triton_qsa(q):
             # Every selected token, prefix or new, is in the pool now (the
             # gathered new K/V was just written), so read it in place instead of
             # packing each request's whole context per layer.
@@ -2728,7 +2737,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 metadata.npu_attention,
             ).flatten(1)
         topk_indices = self._expand_block_indices(topk_indices, metadata)
-        if _is_npu or not q.is_cuda:
+        if _is_npu or not _runs_triton_qsa(q):
             slots = self._logical_to_physical(topk_indices, metadata)
             if _is_npu:
                 attention = _npu_sparse_attention
@@ -2894,7 +2903,9 @@ class QwenSparseAttnBackend(AttentionBackend):
             k_scales=None if kv_scales is None else kv_scales[0],
             v_scales=None if kv_scales is None else kv_scales[1],
         )
-        if is_hip():
+        # XPU has no flash-attn varlen kernel for this shape; use the Triton
+        # packed decode like ROCm.
+        if is_hip() or _is_xpu:
             relative_indices = torch.arange(
                 topk, dtype=torch.int32, device=q.device
             ).expand(batch, -1)

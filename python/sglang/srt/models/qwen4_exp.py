@@ -151,6 +151,38 @@ _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD = 1024
 _GFX950_ROWMAJOR_WEIGHTS = ((9216, 2048), (256, 2048), (12288, 2048))
 
 
+_PLE_MXFP8_FORMAT = "mxfp8-quantized"
+_E8M0_BIAS = 127
+
+
+def _ple_table_mxfp8_group_size(
+    quant_config: Optional[QuantizationConfig], prefix: str
+) -> Optional[int]:
+    """Column group size of a compressed-tensors MXFP8 PLE table, else None.
+
+    AutoRound MXFP8 exports (e.g. intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound) store
+    each ``ngram_embedding.shard_N`` as F8_E4M3 ``weight`` plus a U8 E8M0
+    ``weight_scale`` with one exponent per ``group_size`` columns, so the rows
+    cannot be served with the per-tensor fp8 scale.
+    """
+    if quant_config is None or quant_config.get_name() != "compressed_tensors":
+        return None
+    target_scheme_map = getattr(quant_config, "target_scheme_map", None) or {}
+    for target, scheme in target_scheme_map.items():
+        if "ngram_embedding" not in target or not isinstance(scheme, dict):
+            continue
+        weights = scheme.get("weights")
+        fmt = scheme.get("format") or getattr(quant_config, "quant_format", None)
+        if (
+            fmt == _PLE_MXFP8_FORMAT
+            and weights is not None
+            and weights.num_bits == 8
+            and weights.group_size
+        ):
+            return int(weights.group_size)
+    return None
+
+
 def _ple_table_is_fp8(
     config: Qwen4ExpTextConfig,
     quant_config: Optional[QuantizationConfig],
@@ -163,6 +195,8 @@ def _ple_table_is_fp8(
     if quant_config is None:
         return False
     if quant_config.get_name() == "fp8":
+        return True
+    if _ple_table_mxfp8_group_size(quant_config, prefix) is not None:
         return True
     if isinstance(quant_config, ModelOptMixedPrecisionConfig):
         return quant_config.resolve_quant_algo(prefix) == "FP8"
@@ -802,6 +836,34 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 use_attn_tp_group=self.use_attn_tp_ngram,
                 **engram_options,
             )
+            # MXFP8 tables carry one E8M0 exponent per scale group of columns;
+            # the exponents are sharded (and offloaded) with their rows.
+            self.ple_scale_group_size = _ple_table_mxfp8_group_size(
+                quant_config, ngram_prefix
+            )
+            if self.ple_scale_group_size is not None:
+                if get_memory().enable_hi_engram:
+                    raise NotImplementedError(
+                        "MXFP8 PLE tables do not support --enable-hi-engram"
+                    )
+                if self.head_dim_per_ngram % self.ple_scale_group_size:
+                    raise ValueError(
+                        "MXFP8 PLE row width must be divisible by the scale "
+                        f"group: {self.head_dim_per_ngram} % "
+                        f"{self.ple_scale_group_size} != 0"
+                    )
+                ngram_embedding.weight_block_scale = torch.empty(
+                    (
+                        ngram_embedding.weight.shape[0],
+                        self.head_dim_per_ngram // self.ple_scale_group_size,
+                    ),
+                    dtype=torch.uint8,
+                )
+                logger.info(
+                    "PLE %s: MXFP8 table with E8M0 scales per %d columns",
+                    ngram_prefix,
+                    self.ple_scale_group_size,
+                )
         # weight_scale stays a real device tensor.
         ngram_embedding.register_buffer(
             "weight_scale", torch.ones(1, dtype=torch.bfloat16), persistent=True
@@ -864,11 +926,46 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         lookup_ids, semantic_tokens = self._prepare_embedding_lookup(
             ngram_ids, forward_batch, physical_tokens
         )
-        embeddings = self.ngram_embedding(lookup_ids)
+        if self.ple_scale_group_size is not None and not isinstance(
+            self.ngram_embedding, Qwen4ExpPinnedHostEmbedding
+        ):
+            embeddings = self._embed_block_scaled_on_device(lookup_ids)
+        else:
+            embeddings = self.ngram_embedding(lookup_ids)
         embeddings = embeddings * self.ngram_embedding.weight_scale
         return self._finish_embedding_lookup(
             embeddings, semantic_tokens, forward_batch, physical_tokens
         )
+
+    def _embed_block_scaled_on_device(self, lookup_ids: torch.Tensor) -> torch.Tensor:
+        """Vocab-parallel lookup of a device-resident MXFP8 table: gather the
+        local shard's F8 rows with their E8M0 exponents, then reduce over TP."""
+        emb = self.ngram_embedding
+        output = torch.empty(
+            (*lookup_ids.shape, emb.embedding_dim),
+            dtype=torch.bfloat16,
+            device=lookup_ids.device,
+        )
+        flat_ids = lookup_ids.reshape(-1)
+        if flat_ids.numel():
+            _launch_ple_gather(
+                emb.weight,
+                emb.weight_block_scale,
+                flat_ids,
+                output,
+                vocab_start=emb.shard_indices.org_vocab_start_index,
+                vocab_end=emb.shard_indices.org_vocab_end_index,
+                scale_group_size=self.ple_scale_group_size,
+            )
+        if (
+            output.numel() > 0
+            and emb.tp_size > 1
+            and not get_attn_tp_context().input_scattered
+        ):
+            if emb.use_attn_tp_group:
+                return attn_tp_all_reduce(output)
+            return tensor_model_parallel_all_reduce(output)
+        return output
 
     def _prepare_embedding_lookup(
         self,
@@ -1038,11 +1135,14 @@ def _gather_ple_embedding_from_pinned_kernel(
     tp_vocab_end,
     is_fp8: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    scale_ptr=0,
+    HAS_BLOCK_SCALE: tl.constexpr = False,
+    SCALE_GROUP: tl.constexpr = 32,
 ):
     row_id = tl.program_id(0)
     global_idx = tl.load(ids_ptr + row_id)
     in_range = (global_idx >= tp_vocab_start) & (global_idx < tp_vocab_end)
-    local_idx = tl.where(in_range, global_idx - tp_vocab_start, 0)
+    local_idx = tl.where(in_range, global_idx - tp_vocab_start, 0).to(tl.int64)
     offsets = tl.arange(0, BLOCK_D)
     mask = offsets < embedding_dim
     if is_fp8:
@@ -1053,11 +1153,53 @@ def _gather_ple_embedding_from_pinned_kernel(
         weight_ptr + local_idx * embedding_dim + offsets,
         mask=mask,
         other=0.0,
-    ).to(tl.bfloat16)
+    )
+    if HAS_BLOCK_SCALE:
+        # MXFP8: one E8M0 exponent (bias 127) per SCALE_GROUP columns.
+        scale_ptr = scale_ptr.to(tl.int64).to(tl.pointer_type(tl.uint8))
+        exponent = tl.load(
+            scale_ptr
+            + local_idx * (embedding_dim // SCALE_GROUP)
+            + offsets // SCALE_GROUP,
+            mask=mask,
+            other=127,
+        )
+        values = values.to(tl.float32) * tl.exp2(exponent.to(tl.float32) - 127.0)
+    values = values.to(tl.bfloat16)
     tl.store(
         output_ptr + row_id * embedding_dim + offsets,
         tl.where(in_range, values, 0.0),
         mask=mask,
+    )
+
+
+def _launch_ple_gather(
+    table: torch.Tensor,
+    block_scale: Optional[torch.Tensor],
+    flat_ids: torch.Tensor,
+    output: torch.Tensor,
+    *,
+    vocab_start: int,
+    vocab_end: int,
+    scale_group_size: Optional[int] = None,
+    weight_ptr: Optional[int] = None,
+) -> None:
+    """Gather ``flat_ids`` rows of a (device, pinned or UVA) PLE table into bf16
+    ``output``; ids outside ``[vocab_start, vocab_end)`` produce zero rows."""
+    embedding_dim = table.shape[-1]
+    has_block_scale = block_scale is not None
+    _gather_ple_embedding_from_pinned_kernel[(flat_ids.numel(),)](
+        weight_ptr if weight_ptr is not None else table.data_ptr(),
+        flat_ids,
+        output,
+        embedding_dim=embedding_dim,
+        tp_vocab_start=vocab_start,
+        tp_vocab_end=vocab_end,
+        is_fp8=table.dtype == torch.float8_e4m3fn,
+        BLOCK_D=triton.next_power_of_2(embedding_dim),
+        scale_ptr=block_scale.data_ptr() if has_block_scale else 0,
+        HAS_BLOCK_SCALE=has_block_scale,
+        SCALE_GROUP=scale_group_size if has_block_scale else 32,
     )
 
 
@@ -1158,6 +1300,25 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         # The scale is tiny; keep it with the model instead of offloading it
         # with the table.
         self.register_buffer("weight_scale", embedding.weight_scale, persistent=True)
+        # MXFP8 per-group exponents live next to their rows in host memory
+        # (1/32 of the table) and are gathered by the same kernel.
+        self.weight_block_scale = None
+        self.ple_scale_group_size = None
+        source_block_scale = getattr(embedding, "weight_block_scale", None)
+        if source_block_scale is not None:
+            if backend != "pinned" or self._stages_on_host or _is_npu:
+                raise NotImplementedError(
+                    "MXFP8 PLE offload supports only the pinned backend on CUDA / XPU"
+                )
+            self.weight_block_scale = allocate_ple_host_table(
+                shape=source_block_scale.shape,
+                dtype=source_block_scale.dtype,
+                backend=backend,
+            )
+            self.ple_scale_group_size = (
+                self.embedding_dim // source_block_scale.shape[-1]
+            )
+            del embedding.weight_block_scale
         del embedding.weight
         self._block_d = triton.next_power_of_2(self.embedding_dim)
 
@@ -1209,15 +1370,15 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
                 if mapping is not None
                 else table.data_ptr()
             )
-            _gather_ple_embedding_from_pinned_kernel[(flat_ids.numel(),)](
-                weight_ptr,
+            _launch_ple_gather(
+                table,
+                self.weight_block_scale,
                 ids,
                 output,
-                embedding_dim=self.embedding_dim,
-                tp_vocab_start=vocab_start,
-                tp_vocab_end=vocab_end,
-                is_fp8=self.weight.dtype == torch.float8_e4m3fn,
-                BLOCK_D=self._block_d,
+                vocab_start=vocab_start,
+                vocab_end=vocab_end,
+                scale_group_size=self.ple_scale_group_size,
+                weight_ptr=weight_ptr,
             )
         return output
 
@@ -2889,8 +3050,13 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             return True
 
         def copy_ple_rows_to_tp_embedding(
-            emb, loaded_weight: torch.Tensor, row_start: int, row_end: int
+            emb,
+            loaded_weight: torch.Tensor,
+            row_start: int,
+            row_end: int,
+            target: Optional[torch.Tensor] = None,
         ) -> None:
+            target = emb.weight.data if target is None else target
             tp_start = getattr(
                 emb, "storage_row_start", emb.shard_indices.org_vocab_start_index
             )
@@ -2903,9 +3069,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 local_start = ov_start - tp_start
                 src_start = ov_start - row_start
                 n_rows = ov_end - ov_start
-                emb.weight.data[local_start : local_start + n_rows].copy_(
+                target[local_start : local_start + n_rows].copy_(
                     loaded_weight[src_start : src_start + n_rows].to(
-                        device=emb.weight.device, dtype=emb.weight.dtype
+                        device=target.device, dtype=target.dtype
                     )
                 )
 
@@ -2919,7 +3085,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 return False
             import re
 
-            match = re.search(r"\.ngram_embedding\.shard_(\d+)\.weight$", name)
+            match = re.search(
+                r"\.ngram_embedding\.shard_(\d+)\.(weight|weight_scale)$", name
+            )
             if not match:
                 return False
             shard_idx = int(match.group(1))
@@ -2928,6 +3096,38 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             if ple_mod is None:
                 return False
             emb = ple_mod.ngram_embedding
+            if match.group(2) == "weight_scale":
+                # MXFP8 per-group E8M0 exponents, row-sharded like the table.
+                block_scale = getattr(emb, "weight_block_scale", None)
+                if block_scale is None:
+                    raise ValueError(
+                        f"{name}: per-group PLE scales need an MXFP8 "
+                        "compressed-tensors quantization config"
+                    )
+                if loaded_weight.shape[-1] != block_scale.shape[-1]:
+                    raise ValueError(
+                        f"{name}: expected {block_scale.shape[-1]} scale "
+                        f"groups per row, got {loaded_weight.shape[-1]}"
+                    )
+                shard_size = (
+                    emb.org_vocab_size + ple_num_sync_shards - 1
+                ) // ple_num_sync_shards
+                shard_start = shard_idx * shard_size
+                copy_ple_rows_to_tp_embedding(
+                    emb,
+                    loaded_weight,
+                    shard_start,
+                    shard_start + loaded_weight.shape[0],
+                    target=block_scale,
+                )
+                return True
+            if getattr(emb, "weight_block_scale", None) is not None and (
+                loaded_weight.dtype != torch.float8_e4m3fn
+            ):
+                raise ValueError(
+                    f"{name}: MXFP8 PLE table expects float8_e4m3fn rows, got "
+                    f"{loaded_weight.dtype}"
+                )
             if (
                 loaded_weight.dtype == torch.float8_e4m3fn
                 and emb.weight.dtype != torch.float8_e4m3fn

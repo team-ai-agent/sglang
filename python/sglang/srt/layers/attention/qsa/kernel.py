@@ -79,6 +79,9 @@ def qsa_fast_topk(
             f"supported values are {supported_topk}"
         )
 
+    if logits.device.type == "xpu":
+        return _masked_ragged_topk(logits, starts, lengths, topk)
+
     # CPU/reference path mirrors the CUDA operator's fixed-width, relative output.
     output = torch.full(
         (logits.shape[0], topk),
@@ -94,6 +97,36 @@ def qsa_fast_topk(
             output[row, :width] = torch.topk(
                 logits[row, start : start + length], width
             ).indices.to(torch.int32)
+    return output
+
+
+def _masked_ragged_topk(
+    logits: torch.Tensor, starts: torch.Tensor, lengths: torch.Tensor, topk: int
+) -> torch.Tensor:
+    """Batched form of the reference loop below: per row, the top-``topk``
+    columns of ``logits[row, start:start + length]`` as start-relative int32
+    indices (value-descending), padded with -1. Out-of-window columns are
+    masked below every in-window score so a row never selects them."""
+    rows, cols = logits.shape
+    output = torch.full((rows, topk), -1, dtype=torch.int32, device=logits.device)
+    if rows == 0 or cols == 0:
+        return output
+    width = min(topk, cols)
+    scores = logits.float()
+    lowest = torch.finfo(torch.float32).min
+    column = torch.arange(cols, device=logits.device)
+    starts = starts.to(torch.int64)
+    lengths = lengths.to(torch.int64)
+    in_window = (column[None, :] >= starts[:, None]) & (
+        column[None, :] < (starts + lengths)[:, None]
+    )
+    # -inf in-window scores still rank above the out-of-window filler.
+    scores = torch.where(
+        in_window, scores.clamp_min(lowest), scores.new_full((), float("-inf"))
+    )
+    indices = torch.topk(scores, width, dim=-1).indices - starts[:, None]
+    valid = torch.arange(width, device=logits.device)[None, :] < lengths[:, None]
+    output[:, :width] = torch.where(valid, indices, -1).to(torch.int32)
     return output
 
 
@@ -361,7 +394,7 @@ def expand_qsa_block_indices(
             compress_ratio,
             token_topk,
         )
-    if block_indices.is_cuda:
+    if block_indices.is_cuda or block_indices.device.type == "xpu":
         # The Triton kernel loads positions/lengths as scalars, so any integer
         # dtype works; skip the int64 conversion copies.
         return triton_expand_qsa_block_indices(
