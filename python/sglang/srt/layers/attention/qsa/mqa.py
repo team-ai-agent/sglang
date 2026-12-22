@@ -16,6 +16,37 @@ from sglang.srt.utils.device import (
 
 _is_npu = is_npu()
 
+
+@functools.lru_cache(maxsize=None)
+def _has_xpu_qsa_mqa() -> bool:
+    """sgl-kernel-xpu ships native QSA MQA scoring with the same contract as
+    the torch references below, which would otherwise materialize fp32 einsum
+    scores over the whole context on XPU."""
+    try:
+        import sgl_kernel  # noqa: F401
+    except ImportError:
+        return False
+    ops = torch.ops.sgl_kernel
+    return hasattr(ops, "qsa_mqa_prefill") and hasattr(ops, "qsa_mqa_decode")
+
+
+def _use_xpu_qsa_mqa(q: torch.Tensor) -> bool:
+    return (
+        q.is_xpu
+        and q.dtype in (torch.bfloat16, torch.float8_e4m3fn)
+        and _has_xpu_qsa_mqa()
+    )
+
+
+def _xpu_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale):
+    return torch.ops.sgl_kernel.qsa_mqa_prefill(
+        q,
+        k,
+        row_starts.to(device=q.device, dtype=torch.int32),
+        row_ends.to(device=q.device, dtype=torch.int32),
+        score_scale,
+    )
+
 try:
     import flashinfer.comm  # noqa: F401
 except ImportError:
@@ -622,7 +653,10 @@ def torch_qsa_mqa_prefill_relative(
     """Reference for the request-relative layout: ``out[r, j]`` is row r's
     score for key ``row_starts[r] + j`` for ``j < row_ends[r] - row_starts[r]``,
     and -inf elsewhere."""
-    full = torch_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
+    if _use_xpu_qsa_mqa(q):
+        full = _xpu_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
+    else:
+        full = torch_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
     columns = row_starts.to(q.device).long().reshape(-1, 1) + torch.arange(
         width, device=q.device
     )
@@ -853,6 +887,8 @@ def qsa_mqa_prefill(
         return qsa_mqa_packed(q, k, row_starts, row_ends)
     if q.is_cuda and HAS_TILELANG:
         return tilelang_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
+    if _use_xpu_qsa_mqa(q):
+        return _xpu_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
     return torch_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
 
 
@@ -869,6 +905,7 @@ def qsa_mqa_prefill_relative(
         return tilelang_qsa_mqa_prefill_relative(
             q, k, row_starts, row_ends, width, score_scale
         )
+    # XPU: torch_qsa_mqa_prefill_relative scores with the native kernel.
     return torch_qsa_mqa_prefill_relative(
         q, k, row_starts, row_ends, width, score_scale
     )
@@ -903,6 +940,17 @@ def qsa_mqa_decode(
             min_scored_len=min_scored_len,
             rows_per_request=rows_per_request,
             num_query_heads=num_query_heads,
+        )
+    if _use_xpu_qsa_mqa(q):
+        # Scores every position below context_lens (no min_scored_len skip);
+        # the top-k reads only each row's valid prefix, as with the fallback.
+        return torch.ops.sgl_kernel.qsa_mqa_decode(
+            q,
+            k_cache,
+            page_table.to(torch.int32),
+            context_lens.to(device=q.device, dtype=torch.int32),
+            max_model_len,
+            score_scale,
         )
     return torch_qsa_mqa_decode(
         q, k_cache, page_table, context_lens, max_model_len, score_scale

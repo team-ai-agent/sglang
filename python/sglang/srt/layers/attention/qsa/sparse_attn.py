@@ -10,6 +10,9 @@ from sglang.kernels.ops.quantization.fp4_compressed_kv import (
     dequant_compressed_kv_fp4,
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.utils import is_xpu
+
+_is_xpu = is_xpu()
 
 _H20_CONFIGS = [
     (32, (32, 8, 2)),
@@ -26,9 +29,21 @@ _L20_CONFIGS = [
 ]
 
 
+# Intel Arc Pro B70 (Xe2, head_dim 256, topk 2051): BLOCK_N=16 always wins;
+# warps fall as rows grow (sweep: 32 rows 1.2 ms vs 2.9 ms for (64, 8, 2);
+# 256 rows 5.1 ms vs 23.5 ms).
+_XPU_CONFIGS = [
+    (32, (16, 8, 2)),
+    (64, (16, 4, 2)),
+    (float("inf"), (16, 2, 2)),
+]
+
+
 def _get_best_config(total_q: int):
     if is_batch_invariant_mode_enabled():
         return (32, 4, 2)
+    if _is_xpu:
+        return next(cfg for limit, cfg in _XPU_CONFIGS if total_q <= limit)
     is_h20 = torch.cuda.is_available() and "H20" in torch.cuda.get_device_name(0)
     table = _H20_CONFIGS if is_h20 else _L20_CONFIGS
     return next(cfg for limit, cfg in table if total_q <= limit)

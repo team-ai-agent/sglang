@@ -1407,7 +1407,11 @@ class QwenSparseAttnBackend(AttentionBackend):
                     metadata.indexer_metadata.token_to_kv_pool, seq_lens.device
                 )
             )
-        return seq_lens.is_cuda and supports_graph_metadata_kernels(
+        # XPU takes the device path too: the host fallback below stages row
+        # lengths from seq_lens_cpu and gave DFLASH target-verify graphs wrong
+        # lengths (wrong logits; eager verify was correct).
+        on_device = seq_lens.is_cuda or seq_lens.is_xpu
+        return on_device and supports_graph_metadata_kernels(
             metadata.indexer_metadata.token_to_kv_pool, seq_lens.device
         )
 
@@ -3129,7 +3133,11 @@ class QwenSparseMultiStepDraftBackend:
         num_padding = getattr(forward_batch, "num_padding", None)
         num_padding = num_padding if num_padding is not None else 0
         # NPU refreshes each step's GBSA schedule after its page table is ready.
-        if not _is_npu and forward_batch.seq_lens.is_cuda and self.attn_backends:
+        if (
+            not _is_npu
+            and (forward_batch.seq_lens.is_cuda or forward_batch.seq_lens.is_xpu)
+            and self.attn_backends
+        ):
             from sglang.srt.layers.attention.qsa.graph_metadata import (
                 launch_draft_graph_metadata,
                 prepare_draft_graph_metadata,

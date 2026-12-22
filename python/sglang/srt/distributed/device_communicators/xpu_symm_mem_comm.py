@@ -113,7 +113,7 @@ class XpuSymmMemComm:
         group: dist.ProcessGroup,
         device: torch.device,
         max_all_reduce_bytes: int = 1 << 20,
-        max_all_gather_bytes: int = 8 << 20,
+        max_all_gather_bytes: int = 16 << 20,
     ):
         import torch.distributed._symmetric_memory as symm_mem
 

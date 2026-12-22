@@ -2054,7 +2054,7 @@ class Envs:
     # all-gather limit is per-rank input bytes and covers decode logits.
     SGLANG_XPU_SYMM_MEM_COMM = EnvBool(True)
     SGLANG_XPU_SYMM_MEM_ALLREDUCE_MAX_SIZE_KB = EnvInt(1024)
-    SGLANG_XPU_SYMM_MEM_ALLGATHER_MAX_SIZE_KB = EnvInt(8192)
+    SGLANG_XPU_SYMM_MEM_ALLGATHER_MAX_SIZE_KB = EnvInt(16384)
 
     # ===================================================================
     # RoPE cache

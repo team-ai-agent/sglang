@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 from typing import Optional
 
 import torch
@@ -80,6 +81,12 @@ def qsa_fast_topk(
         )
 
     if logits.device.type == "xpu":
+        if topk in _XPU_FAST_TOPK_K and _has_xpu_fast_topk():
+            # sgl-kernel-xpu radix top-k: same contract as CUDA fast_topk_v2
+            # (start-relative int32, valid entries first, -1 padding).
+            return torch.ops.sgl_kernel.fast_topk(
+                logits.float().contiguous(), lengths, topk, starts
+            )
         return _masked_ragged_topk(logits, starts, lengths, topk)
 
     # CPU/reference path mirrors the CUDA operator's fixed-width, relative output.
@@ -98,6 +105,18 @@ def qsa_fast_topk(
                 logits[row, start : start + length], width
             ).indices.to(torch.int32)
     return output
+
+
+_XPU_FAST_TOPK_K = (512, 2048)
+
+
+@functools.lru_cache(maxsize=None)
+def _has_xpu_fast_topk() -> bool:
+    try:
+        import sgl_kernel  # noqa: F401
+    except ImportError:
+        return False
+    return hasattr(torch.ops.sgl_kernel, "fast_topk")
 
 
 def _masked_ragged_topk(
