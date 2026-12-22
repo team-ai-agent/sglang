@@ -253,20 +253,11 @@ export const Qwen3Deployment = () => {
       if (prev.hardware === 'arc_b') {
         if (optionName === 'modelsize' && !modelConfigs[value]?.arc_b) return prev;
         if (optionName === 'quantization' && !modelConfigs[prev.modelsize].arc_b[value]) return prev;
-        if (((prev.quantization === 'fp8' && prev.modelsize === '32b') ||
-             (prev.quantization === 'bf16' && prev.modelsize === '14b')) &&
-            ((['reasoningParser', 'toolcall'].includes(optionName) && value !== 'disabled') ||
-             (optionName === 'category' && value !== 'base'))) return prev;
       }
       const newValues = { ...prev, [optionName]: value };
 
       if (prev.hardware === 'arc_b' && optionName === 'quantization' && value === 'bf16' && prev.modelsize === '30b' && prev.category === 'instruct') {
         newValues.category = 'base';
-      }
-      if (prev.hardware === 'arc_b' && optionName === 'quantization' && value === 'fp8' && prev.modelsize !== '30b') {
-        newValues.category = 'base';
-        newValues.reasoningParser = 'disabled';
-        newValues.toolcall = 'disabled';
       }
       if (optionName === 'hardware' && value === 'arc_b') {
         if (!modelConfigs[newValues.modelsize].arc_b) {
@@ -286,7 +277,7 @@ export const Qwen3Deployment = () => {
         }
       }
 
-      if (newValues.hardware === 'arc_b' && ['14b', '8b', '4b', '1.7b', '0.6b'].includes(newValues.modelsize)) {
+      if (newValues.hardware === 'arc_b' && newValues.modelsize !== '30b') {
         newValues.category = 'base';
       }
 

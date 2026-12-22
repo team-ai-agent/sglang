@@ -11,11 +11,7 @@ export const config = (() => {
     ],
     gpus: 1,
     topology: { tp_size: 1, ulysses_degree: 1, ring_degree: 1 },
-    env: s.hw === "arc_b"
-      ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=xpu"]
-      : s.hw === "xeon"
-        ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu"]
-        : [],
+    env: s.hw === "xeon" ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu"] : [],
   });
   const defaults = {
     hw: "b200",

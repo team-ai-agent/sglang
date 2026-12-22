@@ -18,7 +18,7 @@ export const config = (() => {
     if (bmg) {
       gpus = 4;
       tp = 4;
-      flags.push("--num-gpus 4", "--tp-size 4", "--attention-backend fa");
+      flags.push("--num-gpus 4", "--tp-size 4");
     } else if (ascend) {
       if (small && s.hw === "a2" && !fast) flags.push("--num-gpus 1");
       else {
@@ -48,7 +48,7 @@ export const config = (() => {
       flags,
       gpus,
       topology: { tp_size: tp, ulysses_degree: sp, ring_degree: 1 },
-      env: bmg ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=xpu"] : xeon ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu"] : [],
+      env: xeon ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu"] : [],
       warnings: ascend ? ["Ascend recipes count NPU chips; one A3 card has two chips."] : [],
     };
   };

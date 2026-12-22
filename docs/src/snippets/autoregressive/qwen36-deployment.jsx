@@ -328,8 +328,6 @@ export const Qwen36Deployment = () => {
     let cmd = `sglang serve --model-path ${modelName}`;
     if (hardware === 'xeon') {
       cmd += ` \\\n  --device cpu \\\n  --disable-overlap-schedule`;
-    } else if (hardware === 'arc_b') {
-      cmd += ` \\\n  --device xpu \\\n  --linear-attn-backend intel_xpu \\\n  --attention-backend intel_xpu`;
     }
     if (hwConfig.tp > 1) {
       cmd += ` \\\n  --tp ${hwConfig.tp}`;

@@ -7,17 +7,13 @@ export const config = (() => {
     const flags = ["--model-path " + modelOf(s)];
     if (s.hw === "a2") flags.push("--num-gpus 1");
     else if (s.hw === "a3") flags.push("--tp-size 1", "--sp-degree 2", "--num-gpus 2");
-    else if (s.hw === "arc_b") flags.push("--num-gpus 2", "--tp-size 2", "--dit-layerwise-offload true", "--attention-backend fa");
+    else if (s.hw === "arc_b") flags.push("--num-gpus 2", "--tp-size 2", "--dit-layerwise-offload true");
     else if (s.hw !== "xeon") flags.push("--ulysses-degree=1", "--ring-degree=1");
     return {
       flags,
       gpus: s.hw === "a3" || s.hw === "arc_b" ? 2 : 1,
       topology: { tp_size: s.hw === "arc_b" ? 2 : 1, ulysses_degree: s.hw === "a3" ? 2 : 1, ring_degree: 1 },
-      env: s.hw === "arc_b"
-        ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=xpu"]
-        : s.hw === "xeon"
-          ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu"]
-          : [],
+      env: s.hw === "xeon" ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu"] : [],
       warnings: s.precision === "nvfp4" ? ["NVFP4 is approximate; evaluate image quality against BF16."] : [],
     };
   };
