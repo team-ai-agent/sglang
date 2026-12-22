@@ -2049,6 +2049,12 @@ class Envs:
     # See docs/references/environment_variables.
     SGLANG_ENABLE_PCIE_IPC_ALLREDUCE = EnvBool(False)
     SGLANG_PCIE_IPC_MAX_NUMEL = EnvInt(0)
+    # XPU: graph-capturable one-shot all-reduce / all-gather over torch symmetric
+    # memory for tensors up to the size limits below (oneCCL otherwise). The
+    # all-gather limit is per-rank input bytes and covers decode logits.
+    SGLANG_XPU_SYMM_MEM_COMM = EnvBool(True)
+    SGLANG_XPU_SYMM_MEM_ALLREDUCE_MAX_SIZE_KB = EnvInt(1024)
+    SGLANG_XPU_SYMM_MEM_ALLGATHER_MAX_SIZE_KB = EnvInt(8192)
 
     # ===================================================================
     # RoPE cache

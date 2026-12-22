@@ -696,7 +696,9 @@ class GroupCoordinator:
 
         self.xpu_communicator: Optional[XpuCommunicator] = None
         if use_xpu_communicator and self.world_size > 1:
-            self.xpu_communicator = XpuCommunicator(group=self.device_group)
+            self.xpu_communicator = XpuCommunicator(
+                group=self.device_group, device=self.device
+            )
 
         # Create message queue
         from sglang.srt.distributed.device_communicators.shm_broadcast import (
@@ -1236,7 +1238,10 @@ class GroupCoordinator:
             torch_symm_mem_comm.all_reduce(input_, out=input_)
         else:
             if input_.is_xpu:
-                xpu_all_reduce_in_place(input_, self.device_group)
+                if self.xpu_communicator is not None:
+                    self.xpu_communicator.all_reduce(input_)
+                else:
+                    xpu_all_reduce_in_place(input_, self.device_group)
             else:
                 torch.distributed.all_reduce(input_, group=self.device_group)
 
@@ -1552,6 +1557,12 @@ class GroupCoordinator:
             input.dtype, self.world_size, self.local_size
         ):
             torch.ops.sgl_kernel.shm_allgather_into_tensor(output, input)
+        elif (
+            self.xpu_communicator is not None
+            and not self.xpu_communicator.disabled
+            and self.xpu_communicator.try_all_gather_into_tensor(output, input)
+        ):
+            return
         else:
             all_gather_single(output, input, group=self.device_group)
 
