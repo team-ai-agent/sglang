@@ -223,3 +223,72 @@ def test_cpu_residual_norm_accepts_noncontiguous_inputs(
     reference = ((normalized * (1 + scale) + shift).to(dtype), residual_reference)
     tolerance = 2e-2 if dtype == torch.bfloat16 else 2e-3
     torch.testing.assert_close(actual, reference, rtol=tolerance, atol=tolerance)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_patch_embed_tokens_true_is_contiguous_and_bit_exact(dtype):
+    from sglang.multimodal_gen.runtime.layers.visual_embedding import PatchEmbed
+
+    torch.manual_seed(42)
+    pe = PatchEmbed(
+        in_chans=4,
+        embed_dim=256,
+        patch_size=(1, 2, 2),
+        flatten=False,
+        dtype=dtype,
+    )
+    latents = torch.randn(1, 4, 2, 4, 4, dtype=dtype)
+    expected = pe(latents).flatten(2).transpose(1, 2)
+    assert not expected.is_contiguous()
+
+    actual = pe(latents, tokens=True).contiguous()
+    assert actual.is_contiguous()
+    torch.testing.assert_close(actual, expected.contiguous(), rtol=0, atol=0)
+
+
+@torch.no_grad()
+def test_causal_wan_forward_passes_contiguous_tokens_to_blocks(
+    single_process_model_parallel,
+):
+    from sglang.multimodal_gen.configs.models.dits.longlive2 import (
+        LongLive2ArchConfig,
+        LongLive2VideoConfig,
+    )
+    from sglang.multimodal_gen.runtime.models.dits.longlive2 import (
+        LongLive2Transformer3DModel,
+    )
+
+    arch = LongLive2ArchConfig(
+        num_attention_heads=2,
+        attention_head_dim=128,
+        in_channels=4,
+        out_channels=4,
+        text_dim=16,
+        freq_dim=16,
+        ffn_dim=32,
+        num_layers=1,
+    )
+    model = LongLive2Transformer3DModel(
+        LongLive2VideoConfig(arch_config=arch), hf_config={}
+    ).to(dtype=torch.bfloat16)
+
+    seen_contiguity = []
+    seen_shapes = []
+
+    class _ContiguityRecorder(torch.nn.Module):
+        def forward(self, hidden_states, *args, **kwargs):
+            seen_contiguity.append(hidden_states.is_contiguous())
+            seen_shapes.append(tuple(hidden_states.shape))
+            return hidden_states
+
+    model.blocks = torch.nn.ModuleList([_ContiguityRecorder()])
+    output = model(
+        hidden_states=torch.randn(1, 4, 2, 4, 4, dtype=torch.bfloat16),
+        encoder_hidden_states=torch.randn(1, 3, 16, dtype=torch.bfloat16),
+        timestep=torch.tensor([[500, 500]]),
+        kv_cache=[None],
+        crossattn_cache=[None],
+    )
+    assert seen_contiguity == [True]
+    assert seen_shapes == [(1, 8, 256)]
+    assert output.shape == (1, 4, 2, 4, 4)
