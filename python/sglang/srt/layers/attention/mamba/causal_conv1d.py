@@ -40,6 +40,10 @@ def _get_seq_lens_cpu(query_start_loc, x):
     return [x.shape[-1]]
 
 
+def _as_int32(t: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+    return t.to(torch.int32) if t is not None and t.dtype != torch.int32 else t
+
+
 def causal_conv1d_fn(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -81,6 +85,29 @@ def causal_conv1d_fn(
 
     out: (batch, dim, seqlen)
     """
+    if x.device.type == "cpu":
+        if activation not in [None, "silu", "swish"]:
+            raise NotImplementedError("activation must be None, silu, or swish")
+        # The CPU kernel expects x to be contiguous in [..., seqlen, dim] layout.
+        if not x.transpose(-1, -2).is_contiguous():
+            x = x.transpose(-1, -2).contiguous().transpose(-1, -2)
+        weight = (weight if weight.dtype == x.dtype else weight.to(x.dtype)).contiguous()
+        if bias is not None:
+            bias = (bias if bias.dtype == x.dtype else bias.to(x.dtype)).contiguous()
+        if has_initial_state is not None and has_initial_state.dtype != torch.bool:
+            has_initial_state = has_initial_state.to(torch.bool)
+        return torch.ops.sgl_kernel.causal_conv1d_fwd_cpu(
+            x,
+            weight,
+            bias,
+            conv_states,
+            _as_int32(query_start_loc),
+            _as_int32(cache_indices),
+            has_initial_state,
+            activation in ["silu", "swish"],
+            pad_slot_id,
+            False,
+        )
     # Use Triton when: (1) there is no compiled conv1d kernel for this device,
     # or (2) input is non-contiguous and seq_lens_cpu is pre-computed by caller.
     # The Triton kernel accepts arbitrary strides, avoiding a .contiguous()
@@ -157,6 +184,36 @@ def causal_conv1d_update(
             indices 0 and 3
     out: (batch, dim) or (batch, dim, seqlen)
     """
+    if x.device.type == "cpu":
+        if activation not in [None, "silu", "swish"]:
+            raise NotImplementedError(
+                f"activation must be None, silu, or swish, actual: {activation}"
+            )
+        squeeze = x.dim() == 3 and x.size(-1) == 1
+        if squeeze:
+            x = x.squeeze(-1)
+        assert cache_seqlens is None, "CPU causal_conv1d_update has no circular buffer"
+        weight = (weight if weight.dtype == x.dtype else weight.to(x.dtype)).contiguous()
+        if bias is not None:
+            bias = (bias if bias.dtype == x.dtype else bias.to(x.dtype)).contiguous()
+        if x.dim() == 2:
+            x_in = x.contiguous()
+        elif not x.transpose(1, 2).is_contiguous():
+            x_in = x.transpose(1, 2).contiguous().transpose(1, 2)
+        else:
+            x_in = x
+        out = torch.ops.sgl_kernel.causal_conv1d_update_cpu(
+            x_in,
+            conv_state,
+            weight,
+            bias,
+            activation in ["silu", "swish"],
+            cache_seqlens,
+            _as_int32(conv_state_indices),
+            pad_slot_id,
+            False,
+        )
+        return out.unsqueeze(-1) if squeeze else out
     use_triton = not _HAS_CONV1D_KERNEL
     if use_triton:
         return _causal_conv1d_update_triton(

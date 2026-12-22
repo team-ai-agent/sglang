@@ -540,15 +540,6 @@ at::Tensor causal_conv1d_update_cpu(
     const std::optional<at::Tensor>& retrieve_next_token,
     const std::optional<at::Tensor>& retrieve_next_sibling,
     const std::optional<at::Tensor>& retrieve_parent_token);
-
-at::Tensor short_conv1d_cpu(
-    const at::Tensor& x,
-    const at::Tensor& weight,
-    const std::optional<at::Tensor>& bias,
-    at::Tensor& conv_states,
-    const at::Tensor& cache_indices,
-    const at::Tensor& has_initial_state,
-    const at::Tensor& query_start_loc);
 #endif
 
 // conv3d fast path for patch embedding
@@ -1096,11 +1087,6 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "Tensor? retrieve_next_token=None, Tensor? retrieve_next_sibling=None,"
       "Tensor? retrieve_parent_token=None) -> Tensor");
   m.impl("causal_conv1d_update_cpu", torch::kCPU, &causal_conv1d_update_cpu);
-
-  m.def(
-      "short_conv1d_cpu(Tensor x, Tensor weight, Tensor? bias, Tensor(a!) conv_states, "
-      "Tensor cache_indices, Tensor has_initial_state, Tensor query_start_loc) -> Tensor");
-  m.impl("short_conv1d_cpu", torch::kCPU, &short_conv1d_cpu);
 #endif
 
   // conv3d fast path for patch embedding

@@ -57,7 +57,6 @@ from sglang.srt.model_loader.weight_utils import (
 )
 from sglang.srt.models.lfm2 import (
     register_shortconv_verify_buffers,
-    shortconv_cpu,
     shortconv_target_verify,
 )
 from sglang.srt.runtime_context import get_parallel
@@ -368,12 +367,7 @@ class Lfm2MoeShortConv(nn.Module):
             conv_state,
         )
 
-        if x.device.type == "cpu":
-            conv_out = shortconv_cpu(
-                self, B_gate * x, meta, forward_batch, conv_state=conv_state
-            )
-            gated_conv_out = C_gate * conv_out
-        elif forward_batch.forward_mode.is_decode() and use_fused:
+        if forward_batch.forward_mode.is_decode() and use_fused:
             gated_conv_out = fused_lfm_short_conv_decode(
                 B_gate,
                 C_gate,
@@ -418,12 +412,20 @@ class Lfm2MoeShortConv(nn.Module):
             )
         else:
             Bx = B_gate * x
-            Bx_t = Bx.transpose(0, 1).contiguous()
+            Bx_t = Bx.transpose(0, 1)
+            if Bx.device.type != "cpu":
+                Bx_t = Bx_t.contiguous()
+            query_start_loc = meta.query_start_loc
+            if query_start_loc is None and Bx.device.type == "cpu":
+                lengths = [0] + list(forward_batch.extend_seq_lens_cpu)
+                query_start_loc = torch.tensor(
+                    lengths, dtype=torch.int32, device=Bx.device
+                ).cumsum(0, dtype=torch.int32)
             conv_out = causal_conv1d_fn(
                 Bx_t,
                 self.conv_weight,
                 self.conv_bias,
-                query_start_loc=meta.query_start_loc,
+                query_start_loc=query_start_loc,
                 cache_indices=meta.cache_indices,
                 has_initial_state=meta.has_initial_state,
                 conv_states=conv_state,

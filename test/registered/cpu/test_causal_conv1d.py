@@ -5,6 +5,14 @@ import sgl_kernel  # noqa: F401
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
+    track_mamba_states_all_layers,
+    track_mamba_states_if_needed,
+)
+from sglang.srt.layers.attention.mamba.causal_conv1d import (
+    causal_conv1d_fn,
+    causal_conv1d_update as causal_conv1d_update_fn,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.cpu_test_utils import parametrize, precision
 from sglang.test.test_utils import CustomTestCase
@@ -104,7 +112,7 @@ class TestCausalConv1d(CustomTestCase):
         batch=[1, 1024],
         dim=[96, 512],
         seqlen=[2, 36],
-        width=[4],
+        width=[3, 4],
         has_bias=[True, False],
         has_initial_state=[True, False],
     )
@@ -164,7 +172,7 @@ class TestCausalConv1d(CustomTestCase):
         batch=[11],
         dim=[96],
         max_seqlen=[66],
-        width=[4],
+        width=[3, 4],
     )
     def test_causal_conv1d_varlen(
         self,
@@ -246,7 +254,7 @@ class TestCausalConv1d(CustomTestCase):
     @parametrize(
         batch=[11],
         dim=[32, 64, 96],
-        width=[4],
+        width=[3, 4],
     )
     def test_causal_conv1d_update(
         self, batch, dim, width, has_bias=False, dtype=torch.bfloat16, prepack=True
@@ -284,7 +292,7 @@ class TestCausalConv1d(CustomTestCase):
     @parametrize(
         batch=[7],
         dim=[96],
-        width=[4],
+        width=[3, 4],
     )
     def test_causal_conv1d_update_with_batch_gather(
         self, batch, dim, width, has_bias=False, dtype=torch.bfloat16, prepack=True
@@ -324,6 +332,407 @@ class TestCausalConv1d(CustomTestCase):
         torch.testing.assert_close(
             conv_state_ref, conv_state[conv_state_indices, :], atol=atol, rtol=rtol
         )
+
+    @parametrize(
+        dim=[17, 37, 64, 77, 109],
+        width=[3, 4],
+        prepack=[True, False],
+        silu=[True, False],
+        amx_layout=[True, False],
+    )
+    def test_causal_conv1d_dim_tail_fwd_and_update(
+        self, dim, width, prepack, silu, amx_layout
+    ):
+        dtype = torch.bfloat16
+        batch = 4
+        seqlen = 35
+        x = torch.randn(batch, seqlen, dim, dtype=dtype).transpose(-1, -2)
+        weight = torch.randn(dim, width, dtype=dtype)
+        bias = torch.randn(dim, dtype=dtype)
+        packed_weight = causal_conv1d_weight_pack(weight) if prepack else weight
+
+        if amx_layout:
+            state = torch.randn(batch, width - 1, dim, dtype=dtype).transpose(1, 2)
+        else:
+            state = torch.randn(batch, dim, width - 1, dtype=dtype)
+        state_ref = state.clone()
+        has_init = torch.tensor([True, False, True, False], dtype=torch.bool)
+        activation = "silu" if silu else None
+
+        out_ref_list = []
+        for b in range(batch):
+            o_b, _ = causal_conv1d_ref(
+                x[b : b + 1],
+                weight,
+                bias,
+                initial_states=state_ref[b : b + 1] if has_init[b] else None,
+                return_final_states=True,
+                final_states_out=state_ref[b : b + 1],
+                activation=activation,
+            )
+            out_ref_list.append(o_b)
+        out_ref = torch.cat(out_ref_list, dim=0)
+
+        out = causal_conv1d_fwd(
+            x,
+            packed_weight,
+            bias,
+            state,
+            None,
+            None,
+            has_init,
+            silu,
+            PAD_SLOT_ID,
+            prepack,
+        )
+
+        atol = rtol = precision[dtype]
+        torch.testing.assert_close(out_ref, out, atol=atol, rtol=rtol)
+        torch.testing.assert_close(state_ref, state, atol=atol, rtol=rtol)
+
+        # Follow-up single-step decode update on the same state (including dim tails)
+        x_step = torch.randn(batch, dim, dtype=dtype)
+        out_step_ref = causal_conv1d_update_ref(
+            x_step, state_ref, weight, bias, activation=activation
+        )
+        out_step = causal_conv1d_update(
+            x_step,
+            state,
+            packed_weight,
+            bias,
+            silu,
+            None,
+            None,
+            PAD_SLOT_ID,
+            prepack,
+        )
+        torch.testing.assert_close(out_step_ref, out_step, atol=atol, rtol=rtol)
+        torch.testing.assert_close(state_ref, state, atol=atol, rtol=rtol)
+
+    @parametrize(
+        width=[3, 4, 7],
+        dim=[37, 77, 128],
+        dtype=[torch.bfloat16, torch.float32],
+    )
+    def test_causal_conv1d_varlen_initial_state_and_pad_slot(self, width, dim, dtype):
+        seqlens = [1, 5, 37, 2]
+        batch = len(seqlens)
+        query_start_loc = torch.tensor(
+            [0] + list(torch.cumsum(torch.tensor(seqlens), 0).tolist()),
+            dtype=torch.int32,
+        )
+        total_tokens = int(query_start_loc[-1].item())
+        total_slots = 6
+
+        x = torch.randn(total_tokens, dim, dtype=dtype).transpose(0, 1)
+        weight = torch.randn(dim, width, dtype=dtype)
+        bias = torch.randn(dim, dtype=dtype)
+        conv_states = torch.randn(total_slots, dim, width - 1, dtype=dtype)
+        conv_states_ref = conv_states.clone()
+        cache_indices = torch.tensor([3, PAD_SLOT_ID, 0, 5], dtype=torch.int32)
+        has_initial_state = torch.tensor([True, True, False, True], dtype=torch.bool)
+
+        out_ref_chunks = []
+        for i, seq_len in enumerate(seqlens):
+            s = int(query_start_loc[i].item())
+            e = int(query_start_loc[i + 1].item())
+            slot = int(cache_indices[i].item())
+            if slot == PAD_SLOT_ID:
+                out_ref_chunks.append(torch.zeros(dim, seq_len, dtype=dtype))
+                continue
+            o_i, _ = causal_conv1d_ref(
+                x[:, s:e].unsqueeze(0),
+                weight,
+                bias,
+                initial_states=(
+                    conv_states_ref[slot : slot + 1] if has_initial_state[i] else None
+                ),
+                return_final_states=True,
+                final_states_out=conv_states_ref[slot : slot + 1],
+                activation=None,
+            )
+            out_ref_chunks.append(o_i.squeeze(0))
+        out_ref = torch.cat(out_ref_chunks, dim=1)
+
+        out = causal_conv1d_fn(
+            x,
+            weight,
+            bias,
+            query_start_loc=query_start_loc,
+            cache_indices=cache_indices,
+            has_initial_state=has_initial_state,
+            conv_states=conv_states,
+            activation=None,
+            pad_slot_id=PAD_SLOT_ID,
+        )
+
+        atol = rtol = precision[dtype]
+        torch.testing.assert_close(out_ref, out, atol=atol, rtol=rtol)
+        torch.testing.assert_close(conv_states_ref, conv_states, atol=atol, rtol=rtol)
+
+    @parametrize(
+        width=[3, 4],
+        dim=[37, 77],
+        prepack=[True, False],
+    )
+    def test_causal_conv1d_update_pad_slot_and_verify(self, width, dim, prepack):
+        dtype = torch.bfloat16
+        total_slots = 5
+        conv_states = torch.randn(total_slots, dim, width - 1, dtype=dtype)
+        conv_states_ref = conv_states.clone()
+        weight = torch.randn(dim, width, dtype=dtype)
+        bias = torch.randn(dim, dtype=dtype)
+        packed_weight = causal_conv1d_weight_pack(weight) if prepack else weight
+
+        # 2D decode with pad slot
+        x_2d = torch.randn(3, dim, dtype=dtype)
+        indices = torch.tensor([2, PAD_SLOT_ID, 4], dtype=torch.int32)
+        out_2d = causal_conv1d_update(
+            x_2d,
+            conv_states,
+            packed_weight,
+            bias,
+            False,
+            None,
+            indices,
+            PAD_SLOT_ID,
+            prepack,
+        )
+        atol = rtol = precision[dtype]
+        torch.testing.assert_close(out_2d[1], torch.zeros(dim, dtype=dtype))
+        for b, slot in [(0, 2), (2, 4)]:
+            o_ref = causal_conv1d_update_ref(
+                x_2d[b : b + 1],
+                conv_states_ref[slot : slot + 1],
+                weight,
+                bias,
+                activation=None,
+            )
+            torch.testing.assert_close(o_ref[0], out_2d[b], atol=atol, rtol=rtol)
+        torch.testing.assert_close(conv_states_ref, conv_states, atol=atol, rtol=rtol)
+
+        # 3D target-verify with intermediate_conv_window
+        draft_len = 4
+        x_3d = torch.randn(2, draft_len, dim, dtype=dtype).transpose(1, 2)
+        v_indices = torch.tensor([1, 3], dtype=torch.int32)
+        inter_win = torch.zeros(2, draft_len, dim, width - 1, dtype=dtype)
+        inter_idx = torch.tensor([0, 1], dtype=torch.int32)
+
+        out_3d = causal_conv1d_update(
+            x_3d,
+            conv_states,
+            packed_weight,
+            bias,
+            False,
+            None,
+            v_indices,
+            PAD_SLOT_ID,
+            prepack,
+            inter_win,
+            inter_idx,
+        )
+        for b, slot in enumerate(v_indices.tolist()):
+            for t in range(draft_len):
+                o_t = causal_conv1d_update_ref(
+                    x_3d[b : b + 1, :, t],
+                    conv_states_ref[slot : slot + 1],
+                    weight,
+                    bias,
+                    activation=None,
+                )
+                torch.testing.assert_close(
+                    o_t[0], out_3d[b, :, t], atol=atol, rtol=rtol
+                )
+                torch.testing.assert_close(
+                    conv_states_ref[slot], inter_win[b, t], atol=atol, rtol=rtol
+                )
+        torch.testing.assert_close(conv_states_ref, conv_states, atol=atol, rtol=rtol)
+
+    def test_causal_conv1d_mismatched_state_dtype(self):
+        # Matches LFM3 extra_buffer where conv_states may be fp32 while x/weight are bf16.
+        dim, width = 77, 7
+        x = torch.randn(5, dim, dtype=torch.bfloat16).transpose(0, 1)
+        weight = torch.randn(dim, width, dtype=torch.bfloat16)
+        bias = torch.randn(dim, dtype=torch.bfloat16)
+        conv_states = torch.randn(3, dim, width - 1, dtype=torch.float32)
+        conv_states_ref = conv_states.clone()
+        qsl = torch.tensor([0, 2, 5], dtype=torch.int32)
+        indices = torch.tensor([2, 0], dtype=torch.int32)
+        has_init = torch.tensor([True, True], dtype=torch.bool)
+
+        out = causal_conv1d_fn(
+            x,
+            weight,
+            bias,
+            query_start_loc=qsl,
+            cache_indices=indices,
+            has_initial_state=has_init,
+            conv_states=conv_states,
+            activation=None,
+        )
+        assert conv_states.dtype == torch.float32
+        for i, (s, e) in enumerate([(0, 2), (2, 5)]):
+            slot = int(indices[i].item())
+            o_ref, s_ref = causal_conv1d_ref(
+                x[:, s:e].unsqueeze(0),
+                weight,
+                bias,
+                initial_states=conv_states_ref[slot : slot + 1].to(torch.bfloat16),
+                return_final_states=True,
+                activation=None,
+            )
+            torch.testing.assert_close(
+                o_ref.squeeze(0), out[:, s:e], atol=2e-2, rtol=2e-2
+            )
+            torch.testing.assert_close(
+                s_ref.squeeze(0).to(torch.float32),
+                conv_states[slot],
+                atol=2e-2,
+                rtol=2e-2,
+            )
+
+    @parametrize(
+        width=[3, 7],
+        dim=[77, 128],
+        has_bias=[True, False],
+    )
+    def test_lfm_gated_short_conv_equivalence(self, width, dim, has_bias):
+        """Verify Python LFM2/LFM2.5/LFM3 gating (B*x -> causal_conv1d -> C*y) vs eager ref."""
+        dtype = torch.bfloat16
+        weight = torch.randn(dim, width, dtype=dtype)
+        bias = torch.randn(dim, dtype=dtype) if has_bias else None
+
+        # Chunked prefill + multi-step decode across 2 requests + 1 pad slot
+        total_slots = 4
+        conv_state = torch.zeros(total_slots, width - 1, dim, dtype=dtype).transpose(
+            1, 2
+        )
+        conv_state_ref = conv_state.clone()
+
+        def eager_gated_prefill(proj, state, slots, qsl, has_init):
+            B_g, C_g, x_in = proj.chunk(3, dim=-1)
+            Bx = B_g * x_in
+            out = torch.zeros_like(Bx)
+            for b, slot in enumerate(slots.tolist()):
+                s, e = int(qsl[b].item()), int(qsl[b + 1].item())
+                if slot == PAD_SLOT_ID or s == e:
+                    continue
+                prefix = state[slot] if has_init[b] else torch.zeros_like(state[slot])
+                cat = torch.cat([prefix, Bx[s:e].T], dim=-1)
+                y = (
+                    F.conv1d(
+                        cat.unsqueeze(0),
+                        weight.unsqueeze(1),
+                        bias,
+                        groups=dim,
+                    )
+                    .squeeze(0)
+                    .T
+                )
+                out[s:e] = C_g[s:e] * y
+                state[slot].copy_(cat[:, -(width - 1) :])
+            return out
+
+        def cpu_gated_prefill(proj, state, slots, qsl, has_init):
+            B_g, C_g, x_in = proj.chunk(3, dim=-1)
+            Bx = B_g * x_in
+            conv_out = causal_conv1d_fn(
+                Bx.transpose(0, 1),
+                weight,
+                bias,
+                query_start_loc=qsl,
+                cache_indices=slots,
+                has_initial_state=has_init,
+                conv_states=state,
+                activation=None,
+            ).transpose(0, 1)
+            return C_g * conv_out
+
+        # Chunk 1 (fresh prefill)
+        qsl1 = torch.tensor([0, 4, 7, 12], dtype=torch.int32)
+        slots = torch.tensor([2, PAD_SLOT_ID, 0], dtype=torch.int32)
+        has_init1 = torch.tensor([False, False, False], dtype=torch.bool)
+        proj1 = torch.randn(12, 3 * dim, dtype=dtype)
+        y1_ref = eager_gated_prefill(proj1, conv_state_ref, slots, qsl1, has_init1)
+        y1 = cpu_gated_prefill(proj1, conv_state, slots, qsl1, has_init1)
+        atol = rtol = precision[dtype]
+        torch.testing.assert_close(y1_ref, y1, atol=atol, rtol=rtol)
+        torch.testing.assert_close(conv_state_ref, conv_state, atol=atol, rtol=rtol)
+
+        # Chunk 2 (chunked prefill continuation with has_initial_state=True)
+        qsl2 = torch.tensor([0, 3, 5, 9], dtype=torch.int32)
+        has_init2 = torch.tensor([True, True, True], dtype=torch.bool)
+        proj2 = torch.randn(9, 3 * dim, dtype=dtype)
+        y2_ref = eager_gated_prefill(proj2, conv_state_ref, slots, qsl2, has_init2)
+        y2 = cpu_gated_prefill(proj2, conv_state, slots, qsl2, has_init2)
+        torch.testing.assert_close(y2_ref, y2, atol=atol, rtol=rtol)
+        torch.testing.assert_close(conv_state_ref, conv_state, atol=atol, rtol=rtol)
+
+        # Multi-step decode using causal_conv1d_update_fn + Python gating
+        dec_slots = torch.tensor([2, 0], dtype=torch.int32)
+        for _ in range(3):
+            proj_d = torch.randn(2, 3 * dim, dtype=dtype)
+            B_g, C_g, x_in = proj_d.chunk(3, dim=-1)
+            Bx = B_g * x_in
+            y_d = C_g * causal_conv1d_update_fn(
+                Bx,
+                conv_state,
+                weight,
+                bias,
+                activation=None,
+                conv_state_indices=dec_slots,
+            )
+            y_d_ref = eager_gated_prefill(
+                proj_d,
+                conv_state_ref,
+                dec_slots,
+                torch.tensor([0, 1, 2], dtype=torch.int32),
+                torch.tensor([True, True], dtype=torch.bool),
+            )
+            torch.testing.assert_close(y_d_ref, y_d, atol=atol, rtol=rtol)
+            torch.testing.assert_close(conv_state_ref, conv_state, atol=atol, rtol=rtol)
+
+    def test_track_mamba_states_cpu_fallback(self):
+        conv_state = torch.randn(8, 32, 3, dtype=torch.float32)
+        temporal_state = torch.randn(8, 4, 8, 8, dtype=torch.float32)
+        cache_indices = torch.tensor([1, 2, 3], dtype=torch.int64)
+        track_indices = torch.tensor([5, 6, 7], dtype=torch.int64)
+        track_mask = torch.tensor([True, False, True], dtype=torch.bool)
+
+        orig_slot_6_conv = conv_state[6].clone()
+        orig_slot_6_temp = temporal_state[6].clone()
+
+        track_mamba_states_if_needed(
+            conv_states=conv_state,
+            ssm_states=temporal_state,
+            cache_indices=cache_indices,
+            mamba_track_mask=track_mask,
+            mamba_track_indices=track_indices,
+            batch_size=3,
+        )
+        torch.testing.assert_close(conv_state[5], conv_state[1])
+        torch.testing.assert_close(temporal_state[5], temporal_state[1])
+        torch.testing.assert_close(conv_state[7], conv_state[3])
+        torch.testing.assert_close(temporal_state[7], temporal_state[3])
+        torch.testing.assert_close(conv_state[6], orig_slot_6_conv)
+        torch.testing.assert_close(temporal_state[6], orig_slot_6_temp)
+
+        # All-layers pool (with empty ssm_states as in LFM2 and check_freed_slots=True)
+        conv_pool = torch.randn(3, 8, 32, 2, dtype=torch.bfloat16)
+        empty_ssm = torch.empty((3, 8, 0), dtype=torch.bfloat16)
+        orig_slot_6_pool = conv_pool[:, 6].clone()
+        track_mamba_states_all_layers(
+            conv_states_pool=conv_pool,
+            ssm_states_pool=empty_ssm,
+            cache_indices=torch.tensor([1, -1, 3], dtype=torch.int64),
+            mamba_track_mask=torch.tensor([True, True, True], dtype=torch.bool),
+            mamba_track_indices=torch.tensor([5, 6, 7], dtype=torch.int64),
+            batch_size=3,
+            check_freed_slots=True,
+        )
+        torch.testing.assert_close(conv_pool[:, 5], conv_pool[:, 1])
+        torch.testing.assert_close(conv_pool[:, 7], conv_pool[:, 3])
+        torch.testing.assert_close(conv_pool[:, 6], orig_slot_6_pool)
 
 
 if __name__ == "__main__":

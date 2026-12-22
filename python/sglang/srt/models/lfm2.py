@@ -248,101 +248,51 @@ def shortconv_target_verify(
                 bs, dtype=torch.int32, device=Bx.device
             )
         scratch_rows = conv._intermediate_state_indices[:bs]
-    conv_out = causal_conv1d_update_triton(
-        Bx_reshaped,
-        meta.layer_cache.conv[0],
-        conv.conv_weight,
-        conv.conv_bias,
-        activation=None,
-        conv_state_indices=meta.cache_indices,
-        intermediate_conv_window=meta.layer_cache.intermediate_conv_window[0],
-        intermediate_state_indices=scratch_rows,
-    )
-    return conv_out.transpose(1, 2).reshape(bs * draft_token_num, -1)
-
-
-def shortconv_cpu(
-    conv: nn.Module,
-    x: torch.Tensor,
-    meta: "ShortConvMetadata",
-    forward_batch: ForwardBatch,
-    conv_state: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
-    if forward_batch.forward_mode.is_target_verify():
-        raise NotImplementedError(
-            "LFM2 speculative short-convolution verification is not supported on CPU."
-        )
-    if conv_state is None:
-        conv_state = meta.layer_cache.conv[0]
-    decode = forward_batch.forward_mode.is_decode()
-    if hasattr(torch.ops.sgl_kernel, "short_conv1d_cpu"):
-        batch = x.shape[0] if decode else meta.cache_indices.shape[0]
-        if decode:
-            cache_indices = meta.cache_indices[:batch]
-            query_start_loc = torch.arange(batch + 1, dtype=torch.int32, device=x.device)
-            has_init = torch.ones(batch, dtype=torch.bool, device=x.device)
-        else:
-            cache_indices = meta.cache_indices
-            qsl = getattr(meta, "query_start_loc", None)
-            if qsl is None:
-                lengths = [0] + list(forward_batch.extend_seq_lens_cpu)
-                query_start_loc = torch.tensor(
-                    lengths, dtype=torch.int32, device=x.device
-                ).cumsum(0, dtype=torch.int32)
-            else:
-                query_start_loc = qsl
-            has_init = meta.has_initial_state.to(dtype=torch.bool, device=x.device)
+    if Bx.device.type == "cpu":
         weight = (
             conv.conv_weight
-            if conv.conv_weight.dtype == x.dtype
-            else conv.conv_weight.to(x.dtype)
-        )
+            if conv.conv_weight.dtype == Bx.dtype
+            else conv.conv_weight.to(Bx.dtype)
+        ).contiguous()
         bias = (
             None
             if conv.conv_bias is None
             else (
                 conv.conv_bias
-                if conv.conv_bias.dtype == x.dtype
-                else conv.conv_bias.to(x.dtype)
-            )
+                if conv.conv_bias.dtype == Bx.dtype
+                else conv.conv_bias.to(Bx.dtype)
+            ).contiguous()
         )
-        return torch.ops.sgl_kernel.short_conv1d_cpu(
-            x,
+        cache_indices = (
+            meta.cache_indices.to(torch.int32)
+            if meta.cache_indices.dtype != torch.int32
+            else meta.cache_indices
+        )
+        conv_out = torch.ops.sgl_kernel.causal_conv1d_update_cpu(
+            Bx_reshaped,
+            meta.layer_cache.conv[0],
             weight,
             bias,
-            conv_state,
+            False,
+            None,
             cache_indices,
-            has_init,
-            query_start_loc,
+            -1,
+            False,
+            meta.layer_cache.intermediate_conv_window[0],
+            scratch_rows.to(torch.int32),
         )
-
-    seq_lens = [1] * x.shape[0] if decode else forward_batch.extend_seq_lens_cpu
-    has_initial_state = (
-        [True] * x.shape[0] if decode else meta.has_initial_state.tolist()
-    )
-    output = torch.zeros_like(x)
-    start = 0
-    for seq_len, slot, has_prefix in zip(
-        seq_lens, meta.cache_indices.tolist(), has_initial_state
-    ):
-        end = start + seq_len
-        if slot != -1 and seq_len:
-            state = conv_state[slot]
-            prefix = state if has_prefix else torch.zeros_like(state)
-            inputs = torch.cat((prefix, x[start:end].T), dim=-1)
-            output[start:end] = (
-                F.conv1d(
-                    inputs.unsqueeze(0),
-                    conv.conv_weight.unsqueeze(1),
-                    conv.conv_bias,
-                    groups=conv.hidden_size_per_partition,
-                )
-                .squeeze(0)
-                .T
-            )
-            state.copy_(inputs[:, -state.shape[-1] :])
-        start = end
-    return output
+    else:
+        conv_out = causal_conv1d_update_triton(
+            Bx_reshaped,
+            meta.layer_cache.conv[0],
+            conv.conv_weight,
+            conv.conv_bias,
+            activation=None,
+            conv_state_indices=meta.cache_indices,
+            intermediate_conv_window=meta.layer_cache.intermediate_conv_window[0],
+            intermediate_state_indices=scratch_rows,
+        )
+    return conv_out.transpose(1, 2).reshape(bs * draft_token_num, -1)
 
 
 class Lfm2ShortConv(nn.Module):
@@ -427,9 +377,7 @@ class Lfm2ShortConv(nn.Module):
         B_gate, C_gate, x = proj.chunk(3, dim=-1)
         Bx = B_gate * x
 
-        if Bx.device.type == "cpu":
-            conv_out = self._forward_cpu(Bx, conv_state, meta, forward_batch)
-        elif forward_batch.forward_mode.is_decode():
+        if forward_batch.forward_mode.is_decode():
             # Decode: single token per request, use optimized update kernel
             conv_out = causal_conv1d_update(
                 Bx,
@@ -445,12 +393,20 @@ class Lfm2ShortConv(nn.Module):
             )
         else:
             # Prefill: multiple tokens, use varlen kernel
-            Bx_t = Bx.transpose(0, 1).contiguous()
+            Bx_t = Bx.transpose(0, 1)
+            if Bx.device.type != "cpu":
+                Bx_t = Bx_t.contiguous()
+            query_start_loc = meta.query_start_loc
+            if query_start_loc is None and Bx.device.type == "cpu":
+                lengths = [0] + list(forward_batch.extend_seq_lens_cpu)
+                query_start_loc = torch.tensor(
+                    lengths, dtype=torch.int32, device=Bx.device
+                ).cumsum(0, dtype=torch.int32)
             conv_out = causal_conv1d_fn(
                 Bx_t,
                 self.conv_weight,
                 self.conv_bias,
-                query_start_loc=meta.query_start_loc,
+                query_start_loc=query_start_loc,
                 cache_indices=meta.cache_indices,
                 has_initial_state=meta.has_initial_state,
                 conv_states=conv_state,
@@ -459,15 +415,6 @@ class Lfm2ShortConv(nn.Module):
 
         output, _ = self.out_proj(C_gate * conv_out)
         return output
-
-    def _forward_cpu(
-        self,
-        x: torch.Tensor,
-        conv_state: torch.Tensor,
-        meta: "ShortConvMetadata",
-        forward_batch: ForwardBatch,
-    ) -> torch.Tensor:
-        return shortconv_cpu(self, x, meta, forward_batch, conv_state=conv_state)
 
 
 class Lfm2BidirectionalShortConv(Lfm2ShortConv):
