@@ -36,6 +36,7 @@ export const Qwen25VLDeployment = () => {
       mi300x: { tp: 8, ep: 0 },
       mi325x: { tp: 8, ep: 0 },
       mi355x: { tp: 8, ep: 0 },
+      arc_b: { tp: 8, ep: 0, memFractionStatic: 0.85 },
       xeon: { tp: 6, ep: 0 }
     },
     '32b': {
@@ -43,6 +44,7 @@ export const Qwen25VLDeployment = () => {
       mi300x: { tp: 2, ep: 0 },
       mi325x: { tp: 2, ep: 0 },
       mi355x: { tp: 2, ep: 0 },
+      arc_b: { tp: 8, ep: 0 },
       xeon: { tp: 6, ep: 0 }
     },
     '7b': {
@@ -89,6 +91,10 @@ export const Qwen25VLDeployment = () => {
 
     if (hwConfig.tp > 1) {
       cmd += ` \\\n  --tp ${hwConfig.tp}`;
+    }
+
+    if (hwConfig.memFractionStatic) {
+      cmd += ` \\\n  --mem-fraction-static ${hwConfig.memFractionStatic}`;
     }
 
     if ((hardware === 'mi300x' || hardware === 'mi325x' || hardware === 'mi355x') && modelSize === '72b') {
@@ -157,9 +163,9 @@ export const Qwen25VLDeployment = () => {
 
   const handleRadioChange = (optionName, value) => {
     setValues((prev) => {
-      if (prev.hardware === 'arc_b' && optionName === 'modelsize' && value !== '7b') return prev;
+      if (prev.hardware === 'arc_b' && optionName === 'modelsize' && !modelConfigs[value]?.arc_b) return prev;
       const next = { ...prev, [optionName]: value };
-      if (optionName === 'hardware' && value === 'arc_b') next.modelsize = '7b';
+      if (optionName === 'hardware' && value === 'arc_b' && !modelConfigs[next.modelsize]?.arc_b) next.modelsize = '7b';
       return next;
     });
   };
@@ -335,7 +341,7 @@ export const Qwen25VLDeployment = () => {
               ) : (
                 items.map((item) => {
                   const isChecked = values[option.name] === item.id;
-                  const isDisabled = Boolean(item.disabled || (values.hardware === 'arc_b' && option.name === 'modelsize' && item.id !== '7b'));
+                  const isDisabled = Boolean(item.disabled || (values.hardware === 'arc_b' && option.name === 'modelsize' && !modelConfigs[item.id]?.arc_b));
                   return (
                     <label
                       key={item.id}
