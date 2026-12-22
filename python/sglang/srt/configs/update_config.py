@@ -241,9 +241,27 @@ def adjust_config_with_unaligned_cpu_tp(
             model_config.get_total_num_kv_heads(),
         )
 
+    per_layer_num_heads = getattr(
+        model_config.hf_text_config,
+        "num_attention_heads_per_layer",
+        getattr(model_config.hf_config, "num_attention_heads_per_layer", None),
+    )
+    if per_layer_num_heads is not None:
+        for config in [model_config.hf_config, model_config.hf_text_config]:
+            if hasattr(config, "num_attention_heads_per_layer"):
+                update_config(
+                    config,
+                    "original_num_attention_heads_per_layer",
+                    list(per_layer_num_heads),
+                )
+
     if (
         model_config.num_attention_heads % tp_size != 0
         or model_config.get_total_num_kv_heads() % tp_size != 0
+        or (
+            per_layer_num_heads is not None
+            and any(h % tp_size != 0 for h in per_layer_num_heads)
+        )
     ):
         if hasattr(model_config.hf_config, "qk_nope_head_dim") and hasattr(
             model_config.hf_config, "qk_rope_head_dim"
@@ -273,6 +291,14 @@ def adjust_config_with_unaligned_cpu_tp(
         num_key_value_heads = pad_vocab_size(total_kv_heads, pad_size)
 
         num_attention_heads = num_key_value_heads * query_heads_per_kv
+        padded_per_layer_num_heads = (
+            [
+                num_key_value_heads * (h // total_kv_heads)
+                for h in per_layer_num_heads
+            ]
+            if per_layer_num_heads is not None
+            else None
+        )
         for config in [
             model_config,
             model_config.hf_config,
@@ -280,6 +306,14 @@ def adjust_config_with_unaligned_cpu_tp(
         ]:
             update_config(config, "num_key_value_heads", num_key_value_heads)
             update_config(config, "num_attention_heads", num_attention_heads)
+            if padded_per_layer_num_heads is not None and hasattr(
+                config, "num_attention_heads_per_layer"
+            ):
+                update_config(
+                    config,
+                    "num_attention_heads_per_layer",
+                    list(padded_per_layer_num_heads),
+                )
 
     adjust_tp_num_heads_if_necessary(model_config.hf_config, tp_size, True)
     if hasattr(model_config.hf_config, "text_config"):

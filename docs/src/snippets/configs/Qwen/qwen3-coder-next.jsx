@@ -54,7 +54,7 @@ export const config = (() => {
       mi300x: { bf16: { tp: 2 }, fp8: { tp: 1 } },
       mi325x: { bf16: { tp: 2 }, fp8: { tp: 1 } },
       mi355x: { bf16: { tp: 2 }, fp8: { tp: 1 } },
-      xeon: { bf16: { tp: 3 }, fp8: { tp: 3 } }
+      xeon: { bf16: { tp: 6 }, fp8: { tp: 6 } }
     }
   };
 
