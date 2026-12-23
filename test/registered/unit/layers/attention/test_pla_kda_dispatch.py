@@ -624,11 +624,21 @@ class TestPLAKDADispatch(CustomTestCase):
                 torch.empty(0, dtype=torch.int32),
                 torch.empty(0, dtype=torch.int32),
             )
-            with self.assertRaisesRegex(ValueError, "CUDA/XPU"):
+            dst = torch.zeros(1, 2, 3, 4)
+            src = torch.ones(1, 2, 1, 3, 4)
+            consumer(
+                dst,
+                src,
+                torch.tensor([1]),
+                torch.tensor([0]),
+            )
+            self.assertTrue(torch.equal(dst[:, 1], src[:, 0, 0]))
+            self.assertEqual(torch.count_nonzero(dst[:, 0]), 0)
+            with self.assertRaisesRegex(ValueError, "length mismatch"):
                 consumer(
-                    torch.empty(1, 2, 3, 4),
-                    torch.empty(1, 2, 1, 3, 4),
-                    torch.tensor([1]),
+                    dst,
+                    src,
+                    torch.tensor([0, 1]),
                     torch.tensor([0]),
                 )
 
