@@ -38,7 +38,28 @@ def _use_xpu_qsa_mqa(q: torch.Tensor) -> bool:
     )
 
 
+@functools.lru_cache(maxsize=None)
+def xpu_qsa_mqa_scores_bf16_queries_on_fp8_keys() -> bool:
+    """Whether the sgl-kernel-xpu QSA MQA ops score BF16 queries against an FP8
+    index cache; older builds need Q in the cache dtype. Probed once, outside
+    graph capture (``QSAIndexer`` construction)."""
+    if not _has_xpu_qsa_mqa():
+        return False
+    q = torch.zeros(1, 4, 128, dtype=torch.bfloat16, device="xpu")
+    k = torch.zeros(1, 1, 128, dtype=torch.float8_e4m3fn, device="xpu")
+    ends = torch.ones(1, dtype=torch.int32, device="xpu")
+    try:
+        torch.ops.sgl_kernel.qsa_mqa_prefill(q, k, ends - 1, ends, None)
+    except RuntimeError:
+        return False
+    return True
+
+
 def _xpu_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale):
+    if q.dtype == torch.bfloat16 and k.dtype == torch.float8_e4m3fn:
+        # Prefill scores packed keys: widening them once is far cheaper than the
+        # kernel widening every key again for each 4-row query tile.
+        k = k.to(torch.bfloat16)
     return torch.ops.sgl_kernel.qsa_mqa_prefill(
         q,
         k,
@@ -46,6 +67,7 @@ def _xpu_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale):
         row_ends.to(device=q.device, dtype=torch.int32),
         score_scale,
     )
+
 
 try:
     import flashinfer.comm  # noqa: F401

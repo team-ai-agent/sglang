@@ -16,6 +16,10 @@ from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
 
+# FP4 KV recipes read back by the compressed QSA backend. The model skips its own
+# K/V FP4 round trip for these, so the target and its MTP draft must agree.
+_QSA_FP4_KV_CACHE_DTYPES = ("fp4_e4m3_block16", "mxfp4")
+
 
 def _checkpoint_kv_cache_quant_algo(hf_config: Any):
     for config in (hf_config, getattr(hf_config, "text_config", None)):
@@ -98,14 +102,20 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
 
     profile = parse_qsa_profile(hf_config)
     if cfg.qsa_indexer_dtype == "fp8_e4m3":
-        # fp8 scoring runs on TileLang fp8 GEMMs, validated on Hopper and Blackwell.
+        # fp8 scoring runs on TileLang fp8 GEMMs (validated on Hopper and
+        # Blackwell) or on the sgl-kernel-xpu QSA MQA kernels, which read the
+        # fp8 keys directly.
         platform = get_platform()
         if not (
-            platform.is_cuda
-            and (platform.is_sm90 or platform.is_sm100 or platform.is_sm120)
+            platform.is_xpu
+            or (
+                platform.is_cuda
+                and (platform.is_sm90 or platform.is_sm100 or platform.is_sm120)
+            )
         ):
             raise ValueError(
-                "--qsa-indexer-dtype fp8_e4m3 requires a CUDA SM90/SM100/SM120 GPU"
+                "--qsa-indexer-dtype fp8_e4m3 requires a CUDA SM90/SM100/SM120 GPU "
+                "or an Intel XPU"
             )
         if profile is None:
             raise ValueError(
@@ -156,24 +166,46 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
                 "parallelism, --enable-nvidia-megakernel, PD disaggregation or host "
                 "KV tiers yet"
             )
-    if dflash_draft == "dmtp" and kv_cache_dtype == "fp4_e4m3_block16":
+    if kv_cache_dtype == "mxfp4" or draft_kv_cache_dtype == "mxfp4":
+        # The MXFP4 store and its dequantizing QSA readers are Triton kernels,
+        # validated on Intel XPU (B70).
+        if not get_platform().is_xpu:
+            raise ValueError("--kv-cache-dtype mxfp4 requires an Intel XPU")
+        if profile is None:
+            raise ValueError(
+                "--kv-cache-dtype mxfp4 requires the compressed QSA indexer"
+            )
+        if fp4_kv_unsupported_features:
+            raise ValueError(
+                "--kv-cache-dtype mxfp4 does not support prefill context "
+                "parallelism, PD disaggregation or host KV tiers yet"
+            )
+    fp4_kv_dtype = next(
+        (
+            dtype
+            for dtype in (kv_cache_dtype, draft_kv_cache_dtype)
+            if dtype in _QSA_FP4_KV_CACHE_DTYPES
+        ),
+        None,
+    )
+    if dflash_draft == "dmtp" and kv_cache_dtype in _QSA_FP4_KV_CACHE_DTYPES:
         raise ValueError(
-            "--kv-cache-dtype fp4_e4m3_block16 does not support DMTP drafts yet"
+            f"--kv-cache-dtype {kv_cache_dtype} does not support DMTP drafts yet"
         )
     if dflash_draft == "dflash":
-        if draft_kv_cache_dtype == "fp4_e4m3_block16":
+        if draft_kv_cache_dtype in _QSA_FP4_KV_CACHE_DTYPES:
             raise ValueError(
                 "DFLASH drafts do not support --speculative-draft-kv-cache-dtype "
-                "fp4_e4m3_block16 yet"
+                f"{draft_kv_cache_dtype} yet"
             )
-        if kv_cache_dtype == "fp4_e4m3_block16" and draft_kv_cache_dtype is None:
+        if kv_cache_dtype in _QSA_FP4_KV_CACHE_DTYPES and draft_kv_cache_dtype is None:
             overrides["speculative_draft_kv_cache_dtype"] = "bf16"
-    elif "fp4_e4m3_block16" in (
+    elif fp4_kv_dtype is not None and draft_kv_cache_dtype not in (
+        None,
         kv_cache_dtype,
-        draft_kv_cache_dtype,
-    ) and draft_kv_cache_dtype not in (None, kv_cache_dtype):
+    ):
         raise ValueError(
-            "--kv-cache-dtype fp4_e4m3_block16 needs the same "
+            f"--kv-cache-dtype {fp4_kv_dtype} needs the same "
             "--speculative-draft-kv-cache-dtype, since the shared layers pick K/V "
             "rounding from it"
         )

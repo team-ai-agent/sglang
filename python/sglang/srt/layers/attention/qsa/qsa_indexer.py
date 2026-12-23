@@ -24,6 +24,7 @@ from sglang.srt.layers.attention.qsa.mqa import (
     qsa_mqa_decode,
     qsa_mqa_prefill,
     qsa_mqa_prefill_relative,
+    xpu_qsa_mqa_scores_bf16_queries_on_fp8_keys,
 )
 from sglang.srt.layers.attention.qsa.tp_shard import qsa_all_to_all
 from sglang.srt.layers.cp.utils import (
@@ -38,9 +39,10 @@ from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import is_npu, is_xpu
 
 _is_npu = is_npu()
+_is_xpu = is_xpu()
 
 # Cap on the fp32 [query_rows, compressed_keys] prefill logits workspace;
 # top-k is per row, so tiling rows does not change the selection.
@@ -70,6 +72,9 @@ class QSAIndexer(MultiPlatformOp):
     ) -> None:
         self._validate_config(config)
         super().__init__()
+        self._bf16_queries_on_fp8_keys = (
+            _is_xpu and xpu_qsa_mqa_scores_bf16_queries_on_fp8_keys()
+        )
         self.layer_id = int(layer_id)
         self.index_n_heads = int(config.indexer_n_heads)
         self.index_kv_heads = int(config.indexer_kv_heads)
@@ -242,15 +247,25 @@ class QSAIndexer(MultiPlatformOp):
             )
             if q is not None:
                 if pool is not None:
-                    q = q.to(pool.qsa_compressed_dtype)
+                    q = q.to(self._query_dtype(pool))
                 return q if query_slice is None else q[query_slice], token_k, False
         q = self.q_layernorm(q_raw.reshape(-1, self.index_head_dim)).reshape(
             -1, self.index_n_heads, self.index_head_dim
         )
         q = self.apply_rope(positions, q)
         if pool is not None:
-            q = q.to(pool.qsa_compressed_dtype)
+            q = q.to(self._query_dtype(pool))
         return q if query_slice is None else q[query_slice], token_k, False
+
+    def _query_dtype(self, pool) -> torch.dtype:
+        """Scoring dtype of the indexer queries. Only keys are cached, so on XPU
+        BF16 queries score an FP8 index cache directly instead of being rounded
+        to FP8 as well."""
+        if self._bf16_queries_on_fp8_keys and (
+            pool.qsa_compressed_dtype == torch.float8_e4m3fn
+        ):
+            return torch.bfloat16
+        return pool.qsa_compressed_dtype
 
     def normalize_compressed_keys(
         self, compressed_keys: torch.Tensor, block_positions: torch.Tensor

@@ -242,16 +242,17 @@ def handle_kv4_compatibility(server_args: Any) -> None:
 
     cfg = resolving_view(server_args)
 
-    if "fp4_e4m3_block16" in (
+    qsa_fp4 = {"fp4_e4m3_block16", "mxfp4"} & {
         cfg.kv_cache_dtype,
         cfg.speculative_draft_kv_cache_dtype,
-    ):
+    }
+    if qsa_fp4:
         from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
 
         if not is_qwen_qsa(model_config_of(server_args).hf_config):
             raise ValueError(
-                "--kv-cache-dtype=fp4_e4m3_block16 is only read by the compressed "
-                "QSA backend (Qwen4-Exp)."
+                f"--kv-cache-dtype={sorted(qsa_fp4)[0]} is only read by the "
+                "compressed QSA backend (Qwen4-Exp)."
             )
         return
 
@@ -1276,7 +1277,7 @@ def validate_prefill_only_disable_kv_cache_args(server_args: Any):
             "Other prefill-only workloads may be supported in a future change once "
             "their attention paths stop reading or writing the paged KV cache."
         )
-    if cfg.kv_cache_dtype in ("nvfp4", "fp4_mx_block16", "fp4_e4m3_block16"):
+    if cfg.kv_cache_dtype in ("nvfp4", "fp4_mx_block16", "fp4_e4m3_block16", "mxfp4"):
         raise ValueError(
             "--prefill-only-disable-kv-cache does not currently support "
             f"--kv-cache-dtype={cfg.kv_cache_dtype} because "

@@ -60,6 +60,7 @@ from sglang.srt.layers.cp.utils import (
 )
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     FP4E4M3Block16KVCacheMethod,
+    MXFP4KVCacheMethod,
 )
 from sglang.srt.layers.quantization.unquant import sm120_qwen_request_rows
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPool
@@ -1767,13 +1768,19 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
 
     def _fp4_kv(self, layer_id):
+        """Packed codes and scales of an FP4 pool layer, else None.
+
+        Per-16 E4M3 scales come back as raw bytes; MXFP4 scales keep their
+        ``float8_e8m0fnu`` type, which the dequantizing readers key on."""
         kv = self.token_to_kv_pool.layer_router.read(layer_id)
-        if not isinstance(
-            getattr(kv.view, "quant_method", None), FP4E4M3Block16KVCacheMethod
-        ):
+        quant_method = getattr(kv.view, "quant_method", None)
+        # MXFP4KVCacheMethod shares the block-16 recipe's packed layout.
+        if not isinstance(quant_method, FP4E4M3Block16KVCacheMethod):
             return None
         k, v, k_scales, v_scales = kv.view.get_raw_kv_buffer(kv.view_layer_id)
-        return k, v, (k_scales.view(torch.uint8), v_scales.view(torch.uint8))
+        if not isinstance(quant_method, MXFP4KVCacheMethod):
+            k_scales, v_scales = k_scales.view(torch.uint8), v_scales.view(torch.uint8)
+        return k, v, (k_scales, v_scales)
 
     def _can_defer_block_expansion(self, forward_mode):
         return (
@@ -2086,7 +2093,8 @@ class QwenSparseAttnBackend(AttentionBackend):
         sequence_lens_tensor = torch.tensor(
             sequence_lens, dtype=torch.int32, device=q.device
         )
-        if save_kv_cache and fp4_kv is None:
+        # XPU reads an FP4 pool in place too, dequantizing inside the kernel.
+        if save_kv_cache and (fp4_kv is None or _is_xpu):
             # Every selected token, prefix or new, is in the pool now, so read
             # it in place instead of packing each request's whole context per
             # layer.
@@ -2110,16 +2118,22 @@ class QwenSparseAttnBackend(AttentionBackend):
                 ]
             if slot_table.stride(-1) != 1:
                 slot_table = slot_table.contiguous()
+            if fp4_kv is None:
+                k_cache, v_cache, fp4_scales = kv_layer.key(), kv_layer.value(), {}
+            else:
+                k_cache, v_cache, (k_scales, v_scales) = fp4_kv
+                fp4_scales = dict(k_scales=k_scales, v_scales=v_scales)
             output = sparse_gqa_paged_prefill_triton(
                 q.contiguous(),
-                kv_layer.key(),
-                kv_layer.value(),
+                k_cache,
+                v_cache,
                 slot_table,
                 topk_indices,
                 cu_seqlens_q,
                 sequence_lens_tensor,
                 layer.scaling,
                 max_q=max(extend_lens, default=1),
+                **fp4_scales,
             )
             return self._pad_extend_output(output, num_output_rows)
 

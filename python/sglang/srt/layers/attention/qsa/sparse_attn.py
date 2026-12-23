@@ -7,7 +7,9 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.quantization.fp4_compressed_kv import (
-    dequant_compressed_kv_fp4,
+    MXFP4_SCALE_BLOCK,
+    dequant_kv_fp4,
+    is_ue8m0_scale,
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.utils import is_xpu
@@ -48,6 +50,21 @@ def _get_best_config(total_q: int):
     is_h20 = torch.cuda.is_available() and "H20" in torch.cuda.get_device_name(0)
     table = _H20_CONFIGS if is_h20 else _L20_CONFIGS
     return next(cfg for limit, cfg in table if total_q <= limit)
+
+
+def _fp4_scale_args(k_scales, v_scales):
+    """Kernel arguments for an FP4 pool's scales: (k, v, SCALE_BLOCK, UE8M0).
+
+    QSA FP4 pools hold per-16 E4M3 scales (``fp4_e4m3_block16``, uint8 bytes) or
+    per-32 UE8M0 scales (``mxfp4``, typed ``float8_e8m0fnu``)."""
+    if is_ue8m0_scale(k_scales):
+        return (
+            k_scales.view(torch.uint8),
+            v_scales.view(torch.uint8),
+            MXFP4_SCALE_BLOCK,
+            True,
+        )
+    return k_scales, v_scales, 16, False
 
 
 @triton.jit
@@ -193,6 +210,8 @@ def _sparse_gqa_chunk_prefill(
     q,
     k,
     v,
+    k_scales,
+    v_scales,
     out,
     indices,
     cu_q,
@@ -221,12 +240,20 @@ def _sparse_gqa_chunk_prefill(
     BLOCK_N: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     SLOT_INDICES: tl.constexpr,
+    FP4: tl.constexpr = False,
+    SCALE_BLOCK: tl.constexpr = 16,
+    UE8M0: tl.constexpr = False,
 ):
     """One query row x one KV head group over its ``topk`` selected tokens.
 
     ``indices`` hold positions relative to row ``cu_k[batch]`` of ``k``/``v``
     (a packed context), or, with ``SLOT_INDICES``, rows of ``k``/``v`` itself
-    (KV-pool slots; ``cu_k`` is unused)."""
+    (KV-pool slots; ``cu_k`` is unused).
+
+    With ``FP4``, ``k``/``v`` are packed E2M1 codes (``HEAD_DIM // 2`` bytes per
+    row) and ``k_scales``/``v_scales`` their contiguous
+    ``[rows, NUM_KV_HEADS, HEAD_DIM // SCALE_BLOCK]`` scales; tiles are
+    dequantized to Q's dtype as they are loaded."""
     query_relative = tl.program_id(0).to(tl.int64)
     batch_group = tl.program_id(1)
     group = batch_group % NUM_KV_HEADS
@@ -269,16 +296,54 @@ def _sparse_gqa_chunk_prefill(
         if SLOT_INDICES:
             # 64-bit: slot * sk_n overflows int32 on a pool of a few M tokens.
             token = token.to(tl.int64)
-        keys = tl.load(
-            k_base + token[None, :] * sk_n + offs_d[:, None] * sk_d,
-            mask=valid[None, :],
-            other=0.0,
-        )
-        values = tl.load(
-            v_base + token[:, None] * sv_n + offs_d[None, :] * sv_d,
-            mask=valid[:, None],
-            other=0.0,
-        )
+        if FP4:
+            scale_row = NUM_KV_HEADS * (HEAD_DIM // SCALE_BLOCK)
+            scale_col = group * (HEAD_DIM // SCALE_BLOCK)
+            keys = dequant_kv_fp4(
+                tl.load(
+                    k_base + token[None, :] * sk_n + (offs_d[:, None] // 2) * sk_d,
+                    mask=valid[None, :],
+                    other=0,
+                ),
+                (offs_d[:, None] % 2) == 1,
+                tl.load(
+                    k_scales
+                    + (k_start + token[None, :]) * scale_row
+                    + scale_col
+                    + offs_d[:, None] // SCALE_BLOCK,
+                    mask=valid[None, :],
+                    other=0,
+                ),
+                UE8M0,
+            )
+            values = dequant_kv_fp4(
+                tl.load(
+                    v_base + token[:, None] * sv_n + (offs_d[None, :] // 2) * sv_d,
+                    mask=valid[:, None],
+                    other=0,
+                ),
+                (offs_d[None, :] % 2) == 1,
+                tl.load(
+                    v_scales
+                    + (k_start + token[:, None]) * scale_row
+                    + scale_col
+                    + offs_d[None, :] // SCALE_BLOCK,
+                    mask=valid[:, None],
+                    other=0,
+                ),
+                UE8M0,
+            )
+        else:
+            keys = tl.load(
+                k_base + token[None, :] * sk_n + offs_d[:, None] * sk_d,
+                mask=valid[None, :],
+                other=0.0,
+            )
+            values = tl.load(
+                v_base + token[:, None] * sv_n + offs_d[None, :] * sv_d,
+                mask=valid[:, None],
+                other=0.0,
+            )
         # Direct callers and the KV pool can be FP8; packing uses Q's dtype.
         # QSA stores unscaled K/V, so a plain cast supports both callers.
         keys = keys.to(q_values.dtype)
@@ -330,6 +395,8 @@ def _pack_qsa_prefill_kv(
     BS,
     COMPACT: tl.constexpr,
     FP4: tl.constexpr,
+    SCALE_BLOCK: tl.constexpr,
+    UE8M0: tl.constexpr,
 ):
     offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     token = offsets // (HEADS * DIM)
@@ -361,16 +428,18 @@ def _pack_qsa_prefill_kv(
     slot = tl.load(req_to_token + req * SR0 + token * SR1, valid, 0).to(tl.int64)
     if FP4:
         high = dim % 2 == 1
-        sf = (slot * HEADS + head) * (DIM // 16) + dim // 16
-        keys = dequant_compressed_kv_fp4(
+        sf = (slot * HEADS + head) * (DIM // SCALE_BLOCK) + dim // SCALE_BLOCK
+        keys = dequant_kv_fp4(
             tl.load(k + slot * SK0 + head * SK1 + dim // 2 * SK2, valid, 0),
             high,
             tl.load(k_scales + sf, valid, 0),
+            UE8M0,
         )
-        values = dequant_compressed_kv_fp4(
+        values = dequant_kv_fp4(
             tl.load(v + slot * SV0 + head * SV1 + dim // 2 * SV2, valid, 0),
             high,
             tl.load(v_scales + sf, valid, 0),
+            UE8M0,
         )
     else:
         keys = tl.load(k + slot * SK0 + head * SK1 + dim * SK2, valid, 0.0)
@@ -394,9 +463,11 @@ def pack_qsa_prefill_kv(
 ):
     fp4 = k_scales is not None
     heads, dim = k.shape[1:]
+    scale_block, ue8m0 = 16, False
     if fp4:
         assert output_dtype is not None
         assert k_scales.is_contiguous() and v_scales.is_contiguous()
+        k_scales, v_scales, scale_block, ue8m0 = _fp4_scale_args(k_scales, v_scales)
         dim *= 2
     packed_k = torch.empty(
         (total_k, heads, dim), dtype=output_dtype or k.dtype, device=k.device
@@ -434,6 +505,8 @@ def pack_qsa_prefill_kv(
         BS=batch_size,
         COMPACT=compact,
         FP4=fp4,
+        SCALE_BLOCK=scale_block,
+        UE8M0=ue8m0,
     )
     return packed_k, packed_v
 
@@ -453,6 +526,8 @@ def sparse_gqa_fwd_interface_triton_ck(
     out = torch.empty_like(q)
     _sparse_gqa_chunk_prefill[(max_q, (cu_q.shape[0] - 1) * num_kv_heads)](
         q,
+        k,
+        v,
         k,
         v,
         out,
@@ -530,9 +605,7 @@ def sparse_gqa_packed_decode_triton(q, k, v, indices, cu_q, cu_k, kv_lens, scale
             group_size=group_size,
             block_m=block_m,
             head_dim=head_dim,
-            config=_get_best_config(
-                total_q if chunk == num_entries else last - first
-            ),
+            config=_get_best_config(total_q if chunk == num_entries else last - first),
         )
     return out
 
@@ -558,6 +631,8 @@ def _launch_packed_decode(
     block_n, warps, stages = config
     _sparse_gqa_chunk_prefill[(1, num_entries * num_kv_heads)](
         q,
+        k,
+        v,
         k,
         v,
         out,
@@ -860,7 +935,18 @@ def _resolve_prefill_slots(
 
 
 def sparse_gqa_paged_prefill_triton(
-    q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, *, max_q
+    q,
+    k_cache,
+    v_cache,
+    slot_table,
+    indices,
+    cu_q,
+    kv_lens,
+    scale,
+    *,
+    max_q,
+    k_scales=None,
+    v_scales=None,
 ):
     """Chunk-prefill sparse attention that reads K/V in place from the KV pool.
 
@@ -876,9 +962,19 @@ def sparse_gqa_paged_prefill_triton(
 
     The slots are resolved in a pass of their own: looking them up inside the
     attention loop puts a second dependent load in front of every K/V load and
-    made the kernel 1.5x slower."""
+    made the kernel 1.5x slower.
+
+    With ``k_scales``/``v_scales``, ``k_cache``/``v_cache`` are an FP4 pool's
+    packed codes, dequantized to Q's dtype inside the attention loop."""
     total_q, num_q_heads, head_dim = q.shape
     num_kv_heads = k_cache.shape[1]
+    fp4 = k_scales is not None
+    if fp4:
+        assert k_cache.shape[2] * 2 == head_dim
+        assert k_scales.is_contiguous() and v_scales.is_contiguous()
+        k_scales, v_scales, scale_block, ue8m0 = _fp4_scale_args(k_scales, v_scales)
+    else:
+        k_scales, v_scales, scale_block, ue8m0 = k_cache, v_cache, 16, False
     group_size = num_q_heads // num_kv_heads
     num_entries = cu_q.shape[0] - 1
     out = torch.empty_like(q)
@@ -911,6 +1007,8 @@ def sparse_gqa_paged_prefill_triton(
         q,
         k_cache,
         v_cache,
+        k_scales,
+        v_scales,
         out,
         slots,
         cu_q,
@@ -939,6 +1037,9 @@ def sparse_gqa_paged_prefill_triton(
         BLOCK_N=block_n,
         HEAD_DIM=head_dim,
         SLOT_INDICES=True,
+        FP4=fp4,
+        SCALE_BLOCK=scale_block,
+        UE8M0=ue8m0,
         num_warps=warps,
         num_stages=stages,
     )
@@ -1024,6 +1125,8 @@ def _compact_kv(
     BLOCK_D: tl.constexpr,
     ZERO_FILL: tl.constexpr,
     FP4: tl.constexpr,
+    SCALE_BLOCK: tl.constexpr,
+    UE8M0: tl.constexpr,
 ):
     batch, head, block = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     cols = block * BLOCK_TOPK + tl.arange(0, BLOCK_TOPK)
@@ -1065,17 +1168,19 @@ def _compact_kv(
     if FP4:
         row = slots.to(tl.int64)[:, None] * heads + head
         code = row * (dim // 2) + dims[None, :] // 2
-        sf = row * (dim // 16) + dims[None, :] // 16
+        sf = row * (dim // SCALE_BLOCK) + dims[None, :] // SCALE_BLOCK
         high = dims[None, :] % 2 == 1
-        keys = dequant_compressed_kv_fp4(
+        keys = dequant_kv_fp4(
             tl.load(k + code, mask=load_mask, other=0),
             high,
             tl.load(k_scales + sf, mask=load_mask, other=0),
+            UE8M0,
         )
-        values = dequant_compressed_kv_fp4(
+        values = dequant_kv_fp4(
             tl.load(v + code, mask=load_mask, other=0),
             high,
             tl.load(v_scales + sf, mask=load_mask, other=0),
+            UE8M0,
         )
     else:
         keys = tl.load(k + src, mask=load_mask, other=0.0)
@@ -1131,9 +1236,11 @@ def qwen_sparse_kv_extraction_compact_triton(
     """
     fp4 = k_scales is not None
     _, heads, dim = k.shape
+    scale_block, ue8m0 = 16, False
     if fp4:
         assert k.is_contiguous() and v.is_contiguous()
         assert k_scales.is_contiguous() and v_scales.is_contiguous()
+        k_scales, v_scales, scale_block, ue8m0 = _fp4_scale_args(k_scales, v_scales)
         dim *= 2
     block_topk = 16
     zero_fill = zero_fill_cols > 0
@@ -1160,6 +1267,8 @@ def qwen_sparse_kv_extraction_compact_triton(
         BLOCK_D=triton.next_power_of_2(dim),
         ZERO_FILL=zero_fill,
         FP4=fp4,
+        SCALE_BLOCK=scale_block,
+        UE8M0=ue8m0,
         num_warps=8,
     )
 

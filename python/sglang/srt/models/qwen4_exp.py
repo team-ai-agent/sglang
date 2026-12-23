@@ -2361,9 +2361,10 @@ class Qwen4ExpAttentionDecoderLayer(
         from sglang.srt.layers.attention.qsa.glue import build_qsa_indexer
 
         self.is_qsa = is_qwen_qsa(config)
-        self.kv_fp4_quant = (
-            config.source_model_type in QWEN4_MODEL_TYPES
-            and get_model().kv_cache_dtype != "fp4_e4m3_block16"
+        # FP4 KV pools quantize on store and every QSA read comes back from the
+        # pool, so a model-side round trip would only round K/V twice.
+        self.kv_fp4_quant = config.source_model_type in QWEN4_MODEL_TYPES and (
+            get_model().kv_cache_dtype not in ("fp4_e4m3_block16", "mxfp4")
         )
         # The prefill graphs' top-k bridges, newest first. Buckets share the newest.
         self._qsa_prefill_topk_bridges: list = []

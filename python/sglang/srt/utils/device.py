@@ -265,9 +265,9 @@ def tensor_from_pointer(
 
 
 def is_float4_e2m1fn_x2(dtype) -> bool:
-    """Check if dtype is float4_e2m1fn_x2 and CUDA is available."""
+    """Check if dtype is float4_e2m1fn_x2 on a device with FP4 KV pools (CUDA, XPU)."""
     target_dtype = getattr(torch, "float4_e2m1fn_x2", None)
-    return is_cuda() and dtype == target_dtype
+    return (is_cuda() or is_xpu()) and dtype == target_dtype
 
 
 def get_cuda_version():
