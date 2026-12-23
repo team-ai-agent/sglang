@@ -29,7 +29,11 @@ export const config = (() => {
       title: 'Quantization',
       items: [
         { id: 'bf16', label: 'BF16', default: true },
-        { id: 'fp8', label: 'FP8', default: false }
+        {
+          id: 'fp8', label: 'FP8', default: false,
+          disabledWhen: (values) => values.modelsize === '9b',
+          disabledReason: 'GLM-4.6V-Flash is available only in BF16. Select the 106B model for FP8.'
+        }
       ]
     },
     reasoning: {
@@ -104,12 +108,12 @@ export const config = (() => {
       return `# Error: Unknown hardware platform: ${hardware}`;
     }
 
+    if (modelsize === '9b' && quantization === 'fp8') {
+      return '# Error: GLM-4.6V-Flash is available only in BF16\n# Please use BF16 for GLM-4.6V-Flash or select the 106B model';
+    }
+
     const quantSuffix = quantization === 'fp8' ? '-FP8' : '';
     const modelName = `zai-org/${config.baseName}${quantSuffix}`;
-
-    if (hardware === 'b300' && modelsize === '9b' && quantization === 'fp8') {
-      return '# Error: GLM-4.6V-Flash-FP8 is not available on B300 in this cookbook configuration\n# Please use BF16 for GLM-4.6V-Flash or select the 106B model';
-    }
 
     let cmd = 'python -m sglang.launch_server \\\n';
     cmd += `  --model ${modelName}`;
