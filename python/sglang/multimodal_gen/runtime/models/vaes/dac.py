@@ -28,8 +28,8 @@ def _snake(x, alpha):
     return x
 
 
-# Scripting this brings model speed up 1.4x
-snake = torch.jit.script(_snake)
+# Keep scripting where available; newer PyTorch builds use the same eager math.
+snake = torch.jit.script(_snake) if hasattr(torch.jit, "script") else _snake
 
 
 # ROCm HIPRTC can fail to compile the scripted bf16 Snake kernel.
