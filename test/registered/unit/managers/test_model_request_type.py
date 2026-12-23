@@ -24,6 +24,7 @@ class TestModelRequestType(CustomTestCase):
         self.manager.num_reserved_tokens = 0
         self.manager.allow_auto_truncate = False
         self.manager.validate_total_tokens = False
+        self.manager._embedding_preserve_last_token_id = None
         self.manager.model_config = SimpleNamespace(
             joint_head_config=None, pointer_head=None
         )
