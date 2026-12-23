@@ -13,6 +13,10 @@ device (one counter per program id, identical on all ranks because every rank
 issues the same sequence of collectives), which keeps the kernels replay-safe;
 slots are double-buffered by epoch parity so a fast rank cannot overwrite data
 a slow rank has not consumed yet.
+
+A bf16 all-reduce packs three bf16 values and a 16-bit epoch flag into each
+64-bit store (75% payload instead of 50%), so it puts a third fewer bytes on the
+P2P link; it accumulates in fp32 in rank order exactly like the 32-bit path.
 """
 
 import logging
@@ -95,6 +99,65 @@ def _ll_collective_kernel(
     tl.store(epoch_ptr + pid, epoch)
 
 
+@triton.jit
+def _ll_bf16x3_all_reduce_kernel(
+    inp_ptr,  # int16 view of the local bf16 input
+    out_ptr,  # bf16 output (may alias the input)
+    n_elems,
+    buf_ptrs_ptr,  # int64[world]: base address of each rank's symmetric buffer
+    epoch_ptr,  # int32[blocks]: per-program epoch (local)
+    slot_words,
+    RANK: tl.constexpr,
+    WORLD: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    epoch = tl.load(epoch_ptr + pid) + 1
+    parity = epoch & 1
+    flag = (epoch & 0xFFFF).to(tl.int64)
+    words = pid * BLOCK + tl.arange(0, BLOCK)
+    e0 = words * 3
+    m0 = e0 < n_elems
+    m1 = e0 + 1 < n_elems
+    m2 = e0 + 2 < n_elems
+    x0 = tl.load(inp_ptr + e0, mask=m0, other=0).to(tl.int64) & 0xFFFF
+    x1 = tl.load(inp_ptr + e0 + 1, mask=m1, other=0).to(tl.int64) & 0xFFFF
+    x2 = tl.load(inp_ptr + e0 + 2, mask=m2, other=0).to(tl.int64) & 0xFFFF
+    packed = (flag << 48) | (x2 << 32) | (x1 << 16) | x0
+    # Whole blocks, tail included: every word of a program's slot then carries
+    # the epoch two collectives back, which a 16-bit flag cannot confuse with
+    # the current one.
+    for r in tl.static_range(WORLD):
+        if r != RANK:
+            peer = tl.load(buf_ptrs_ptr + r).to(tl.pointer_type(tl.int64))
+            tl.store(peer + (parity * WORLD + RANK) * slot_words + words, packed)
+
+    mine = tl.load(buf_ptrs_ptr + RANK).to(tl.pointer_type(tl.int64))
+    acc0 = tl.zeros([BLOCK], dtype=tl.float32)
+    acc1 = tl.zeros([BLOCK], dtype=tl.float32)
+    acc2 = tl.zeros([BLOCK], dtype=tl.float32)
+    # Same rank order on every rank: bit-identical results.
+    for r in tl.static_range(WORLD):
+        if r == RANK:
+            v = packed
+        else:
+            src = mine + (parity * WORLD + r) * slot_words + words
+            ready = 0
+            while ready == 0:
+                v = tl.load(src, cache_modifier=".cv", volatile=True)
+                ready = tl.min((((v >> 48) & 0xFFFF) == flag).to(tl.int32), axis=0)
+            v = tl.load(src, cache_modifier=".cv", volatile=True)
+        acc0 += ((v & 0xFFFF).to(tl.int32) << 16).to(tl.float32, bitcast=True)
+        acc1 += (((v >> 16) & 0xFFFF).to(tl.int32) << 16).to(tl.float32, bitcast=True)
+        acc2 += (((v >> 32) & 0xFFFF).to(tl.int32) << 16).to(tl.float32, bitcast=True)
+
+    # fp32 accumulation, a single rounding back to bf16.
+    tl.store(out_ptr + e0, acc0.to(tl.bfloat16), mask=m0)
+    tl.store(out_ptr + e0 + 1, acc1.to(tl.bfloat16), mask=m1)
+    tl.store(out_ptr + e0 + 2, acc2.to(tl.bfloat16), mask=m2)
+    tl.store(epoch_ptr + pid, epoch)
+
+
 def _as_i64(ptrs):
     # USM device addresses can have the top bit set; reinterpret as signed.
     return [p - (1 << 64) if p >= (1 << 63) else p for p in ptrs]
@@ -107,6 +170,10 @@ class XpuSymmMemComm:
     # 8x2048 bf16 all-reduce and ~7.9 us for 16x2048 inside an XPU graph.
     BLOCK = 128  # 32-bit words per program
     NUM_WARPS = 4
+    # bf16 all-reduces from 32 KB (8x2048) up pack three values per store:
+    # 6.2 -> 5.8 us at 8x2048, 10.6 -> 8.8 us at 32x2048, 16.6 -> 12.9 us at
+    # 64x2048 on B70. Below that the 32-bit path's lighter loads win by ~0.2 us.
+    BF16X3_MIN_BYTES = 32 << 10
 
     def __init__(
         self,
@@ -134,6 +201,23 @@ class XpuSymmMemComm:
             _as_i64(self.hdl.buffer_ptrs), dtype=torch.int64, device=device
         )
         self.epochs = torch.zeros(self.max_blocks, dtype=torch.int32, device=device)
+        # bf16 all-reduce: its own slots and epochs, since its 16-bit flags must
+        # not meet the 32-bit path's words.
+        self.bf16_slot_words = (
+            triton.cdiv(triton.cdiv(max_all_reduce_bytes // 2, 3), self.BLOCK)
+            * self.BLOCK
+        )
+        self.bf16_buf = symm_mem.empty(
+            2 * self.world * self.bf16_slot_words, dtype=torch.int64, device=device
+        )
+        self.bf16_buf.zero_()
+        self.bf16_hdl = symm_mem.rendezvous(self.bf16_buf, group.group_name)
+        self.bf16_buf_ptrs = torch.tensor(
+            _as_i64(self.bf16_hdl.buffer_ptrs), dtype=torch.int64, device=device
+        )
+        self.bf16_epochs = torch.zeros(
+            self.bf16_slot_words // self.BLOCK, dtype=torch.int32, device=device
+        )
         torch.xpu.synchronize(device)
         dist.barrier(group=group)
 
@@ -175,9 +259,27 @@ class XpuSymmMemComm:
             num_warps=self.NUM_WARPS,
         )
 
+    def _launch_bf16_all_reduce(self, inp, out):
+        n_elems = inp.numel()
+        _ll_bf16x3_all_reduce_kernel[(triton.cdiv(n_elems, 3 * self.BLOCK),)](
+            inp.view(-1).view(torch.int16),
+            out.view(-1),
+            n_elems,
+            self.bf16_buf_ptrs,
+            self.bf16_epochs,
+            self.bf16_slot_words,
+            RANK=self.rank,
+            WORLD=self.world,
+            BLOCK=self.BLOCK,
+            num_warps=self.NUM_WARPS,
+        )
+
     def all_reduce(self, inp: torch.Tensor, out: torch.Tensor = None) -> torch.Tensor:
         out = inp if out is None else out
-        self._launch(inp, out, gather=False)
+        if inp.dtype == torch.bfloat16 and inp.numel() * 2 >= self.BF16X3_MIN_BYTES:
+            self._launch_bf16_all_reduce(inp, out)
+        else:
+            self._launch(inp, out, gather=False)
         return out
 
     def all_gather_into_tensor(self, output: torch.Tensor, inp: torch.Tensor):
