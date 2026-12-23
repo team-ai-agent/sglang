@@ -26,6 +26,24 @@ def handle_dllm_inference(server_args: Any):
         return
     from sglang.srt.dllm.algorithm import get_algorithm_cls
 
+    # Resolve this before graph-dependent attention backend selection.
+    if cfg.device == "cpu":
+        graph_config = cfg.cuda_graph_config
+        if any(
+            getattr(graph_config, phase).backend != Backend.DISABLED
+            for phase in Phase.ALL
+        ):
+            logger.warning(
+                "CUDA graphs are disabled for diffusion LLM inference on CPUs"
+            )
+            for phase in Phase.ALL:
+                graph_config = with_phase(graph_config, phase, backend=Backend.DISABLED)
+            declare_resolution(
+                server_args,
+                "_handle_dllm_inference",
+                cuda_graph_config=graph_config,
+            )
+
     run_post_process_pass(server_args, _dllm_attention_backend)
     get_algorithm_cls(cfg.dllm_algorithm).configure_server_args(server_args)
 
