@@ -475,7 +475,12 @@ class UnquantizedLinearMethod(LinearMethodBase):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if USE_CPU_AMX:
-            _amx_process_weight_after_loading(layer, ["weight"])
+            if isinstance(layer.weight, DTensor):
+                # FSDP owns the parameter and gathers row-major shards per forward.
+                # AMX prepacking changes that layout and replaces the parameter.
+                layer.use_intel_amx_backend = False
+            else:
+                _amx_process_weight_after_loading(layer, ["weight"])
 
     def apply(
         self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None

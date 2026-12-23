@@ -234,6 +234,10 @@ A 1.3B video DiT moves about 2.6 GB a step, on the order of a tenth of a one-sec
 
 FSDP sharding granularity matters. SGLang Diffusion prefers sharding direct repeated transformer block entries such as `transformer_blocks.0` or `blocks.0`. Coarser sharding lowers wrapper count but can increase all-gather peak memory; finer sharding can reduce transient memory but adds communication and scheduling overhead. If a model does not define an explicit sharding rule, the loader falls back to repeated block class names and common direct numbered block paths.
 
+On Intel Xeon CPUs, unquantized FSDP linear layers keep their DTensor weights in
+row-major layout and use PyTorch linear operations after all-gather. AMX
+prepacking remains enabled for eligible non-DTensor CPU weights.
+
 **CFG parallelism** splits positive and negative CFG branches across GPUs. For Qwen/Wan workloads with normal step counts, this is the most reliable multi-GPU speedup observed so far.
 
 **SP/Ulysses/Ring** splits sequence work. It can help video workloads, but validated Qwen/Wan runs showed CFG parallelism outperforming SP for latency.
