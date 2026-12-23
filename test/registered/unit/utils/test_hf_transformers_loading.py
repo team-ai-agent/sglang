@@ -178,6 +178,76 @@ class TestHFTransformersLoading(unittest.TestCase):
         self.assertEqual(theta, 1000000.0)
         self.assertEqual(rope["factor"], 8.0)
 
+    def test_quantization_config_override_merges_with_checkpoint(self):
+        # A partial override (e.g. a compressed-tensors linear_fp8_config for
+        # online FP8) must keep the checkpoint's quantization scheme.
+        config = self.text_config()
+        config["quantization_config"] = {
+            "quant_method": "compressed-tensors",
+            "format": "mixed-precision",
+            "config_groups": {"group_0": {"targets": ["Linear"]}},
+            "ignore": ["lm_head"],
+        }
+        self.write_config(config)
+        linear_fp8_config = {
+            "activation_scheme": "dynamic",
+            "ignored_layers": ["visual", "mlp.gate"],
+        }
+
+        config = get_config(
+            self.model_path,
+            trust_remote_code=False,
+            local_files_only=True,
+            model_override_args={
+                "quantization_config": {"linear_fp8_config": linear_fp8_config}
+            },
+        )
+
+        quant = config.quantization_config
+        self.assertEqual(quant["quant_method"], "compressed-tensors")
+        self.assertEqual(quant["config_groups"], {"group_0": {"targets": ["Linear"]}})
+        self.assertEqual(quant["ignore"], ["lm_head"])
+        self.assertEqual(quant["linear_fp8_config"], linear_fp8_config)
+
+    def test_full_quantization_config_override_replaces_checkpoint(self):
+        # An override that names its quant_method is a whole scheme: it replaces
+        # the checkpoint's instead of merging into it.
+        config = self.text_config()
+        config["quantization_config"] = {
+            "quant_method": "compressed-tensors",
+            "format": "mixed-precision",
+            "ignore": ["lm_head"],
+        }
+        self.write_config(config)
+        override = {"quant_method": "fp8", "activation_scheme": "dynamic"}
+
+        config = get_config(
+            self.model_path,
+            trust_remote_code=False,
+            local_files_only=True,
+            model_override_args={"quantization_config": override},
+        )
+
+        self.assertEqual(config.quantization_config, override)
+
+    def test_partial_quantization_override_skips_unquantized_checkpoint(self):
+        # A speculative draft shares the target's override args; a BF16 draft
+        # has no scheme for a partial quantization_config to patch.
+        self.write_config(self.text_config())
+
+        config = get_config(
+            self.model_path,
+            trust_remote_code=False,
+            local_files_only=True,
+            model_override_args={
+                "quantization_config": {
+                    "linear_fp8_config": {"activation_scheme": "dynamic"}
+                }
+            },
+        )
+
+        self.assertIsNone(getattr(config, "quantization_config", None))
+
     def test_tokenizer_loading_preserves_batch_special_tokens_and_chat(self):
         self.write_config(self.text_config())
         self.make_tokenizer().save_pretrained(self.model_path)

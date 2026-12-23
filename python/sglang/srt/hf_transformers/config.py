@@ -511,6 +511,27 @@ def get_config(
                 # v5's rope_scaling setter replaces rope_parameters wholesale;
                 # merge so partial overrides keep rope_theta (#41227).
                 setattr(config, key, {**current, **value})
+            elif (
+                key == "quantization_config"
+                and isinstance(value, dict)
+                and "quant_method" not in value
+                and isinstance(current, dict)
+            ):
+                # Merge a partial override (no quant_method, e.g. a
+                # compressed-tensors linear_fp8_config that quantizes the layers
+                # the checkpoint keeps unquantized online) into the checkpoint's
+                # scheme; a full override still replaces it.
+                setattr(config, key, {**current, **value})
+            elif (
+                key == "quantization_config"
+                and isinstance(value, dict)
+                and "quant_method" not in value
+                and not current
+            ):
+                # A partial override patches a checkpoint's own scheme; a model
+                # without one (e.g. a BF16 speculative draft sharing the
+                # target's override args) has nothing to patch.
+                continue
             else:
                 setattr(config, key, value)
 

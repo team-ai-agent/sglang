@@ -86,6 +86,7 @@ from sglang.srt.layers.quantization.unquant import (
     UnquantizedFusedMoEMethod,
     UnquantizedLinearMethod,
 )
+from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.platforms.device_mixin import DeviceCapability
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import is_cpu, is_hip, is_npu, is_sail, is_xpu
@@ -248,6 +249,11 @@ class CompressedTensorsConfig(QuantizationConfig):
             # If linear_fp8_config is set, use FP8 for linear layers
             # This allows mixed quantization: experts with int4, linear layers with fp8
             if self.linear_fp8_config is not None:
+                ignored_layers = self.linear_fp8_config.ignored_layers
+                if ignored_layers and is_layer_skipped(
+                    prefix, ignored_layers, fused_mapping=self.packed_modules_mapping
+                ):
+                    return UnquantizedLinearMethod()
                 return Fp8LinearMethod(self.linear_fp8_config)
             scheme = self.get_linear_scheme(layer=layer, layer_name=prefix)
             if scheme is None:
