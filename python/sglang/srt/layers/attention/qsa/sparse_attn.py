@@ -8,6 +8,7 @@ import triton.language as tl
 
 from sglang.kernels.ops.quantization.fp4_compressed_kv import (
     MXFP4_SCALE_BLOCK,
+    dequant_fp4_nibble,
     dequant_kv_fp4,
     is_ue8m0_scale,
 )
@@ -366,6 +367,118 @@ def _sparse_gqa_chunk_prefill(
         output,
         mask=(offs_h < GROUP_SIZE)[:, None],
     )
+
+
+@triton.jit
+def _sparse_gqa_chunk_prefill_fp4(
+    q,
+    k,
+    v,
+    k_scales,
+    v_scales,
+    out,
+    slots,
+    cu_q,
+    kv_lens,
+    scale,
+    topk,
+    sq_m,
+    sq_h,
+    sk_n,
+    sk_h,
+    sv_n,
+    sv_h,
+    ss_n,
+    ss_h,
+    so_m,
+    so_h,
+    si_m,
+    NUM_KV_HEADS: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    SCALE_BLOCK: tl.constexpr,
+    UE8M0: tl.constexpr,
+):
+    """``_sparse_gqa_chunk_prefill`` with ``SLOT_INDICES`` over an FP4 pool,
+    split into even and odd dims like ``_sparse_gqa_decode_split_fp4``: tiles
+    load whole code rows, and ``q.k = q_even.k_even + q_odd.k_odd``."""
+    HALF: tl.constexpr = HEAD_DIM // 2
+    query_relative = tl.program_id(0).to(tl.int64)
+    batch_group = tl.program_id(1)
+    group = batch_group % NUM_KV_HEADS
+    batch = batch_group // NUM_KV_HEADS
+    q_start = tl.load(cu_q + batch)
+    q_end = tl.load(cu_q + batch + 1)
+    query = (q_start + query_relative).to(tl.int64)
+    if query >= q_end:
+        return
+    kv_len = tl.load(kv_lens + batch).to(tl.int64)
+    visible = query_relative + kv_len - (q_end - q_start) + 1
+    row_topk = tl.minimum(topk, visible)
+    row_limit = tl.minimum(topk, ((row_topk + BLOCK_N - 1) // BLOCK_N) * BLOCK_N)
+    offs_h = tl.arange(0, BLOCK_M)
+    offs_j = tl.arange(0, HALF)
+    head_mask = offs_h < GROUP_SIZE
+    heads = group * GROUP_SIZE + offs_h
+    q_row = q + query * sq_m + heads[:, None] * sq_h + 2 * offs_j[None, :]
+    q_even = tl.load(q_row, mask=head_mask[:, None], other=0.0)
+    q_odd = tl.load(q_row + 1, mask=head_mask[:, None], other=0.0)
+    q_even = (q_even * scale * 1.4426950408).to(q_even.dtype)
+    q_odd = (q_odd * scale * 1.4426950408).to(q_odd.dtype)
+    k_base = k + group * sk_h
+    v_base = v + group * sv_h
+    scale_col = group * ss_h + offs_j // (SCALE_BLOCK // 2)
+    slot_row = slots + query * si_m
+    max_value = tl.full([BLOCK_M], -float("inf"), tl.float32)
+    normalizer = tl.zeros([BLOCK_M], tl.float32)
+    acc_even = tl.zeros([BLOCK_M, HALF], tl.float32)
+    acc_odd = tl.zeros([BLOCK_M, HALF], tl.float32)
+    offs_n = tl.arange(0, BLOCK_N)
+    for start in range(0, row_limit, BLOCK_N):
+        current = start + offs_n
+        token = tl.load(slot_row + current, mask=current < topk, other=-1)
+        valid = token >= 0
+        # 64-bit: slot * sk_n overflows int32 on a pool of a few M tokens.
+        token = token.to(tl.int64)
+        k_codes = tl.load(
+            k_base + token[:, None] * sk_n + offs_j[None, :],
+            mask=valid[:, None],
+            other=0,
+        ).to(tl.int32)
+        v_codes = tl.load(
+            v_base + token[:, None] * sv_n + offs_j[None, :],
+            mask=valid[:, None],
+            other=0,
+        ).to(tl.int32)
+        k_scale = tl.load(
+            k_scales + token[:, None] * ss_n + scale_col[None, :],
+            mask=valid[:, None],
+            other=0,
+        )
+        v_scale = tl.load(
+            v_scales + token[:, None] * ss_n + scale_col[None, :],
+            mask=valid[:, None],
+            other=0,
+        )
+        k_even = dequant_fp4_nibble(k_codes & 15, k_scale, UE8M0).to(q_even.dtype)
+        k_odd = dequant_fp4_nibble(k_codes >> 4, k_scale, UE8M0).to(q_even.dtype)
+        v_even = dequant_fp4_nibble(v_codes & 15, v_scale, UE8M0).to(q_even.dtype)
+        v_odd = dequant_fp4_nibble(v_codes >> 4, v_scale, UE8M0).to(q_even.dtype)
+        scores = tl.dot(q_even, tl.trans(k_even)) + tl.dot(q_odd, tl.trans(k_odd))
+        scores = tl.where(valid[None, :], scores, -float("inf"))
+        next_max = tl.maximum(max_value, tl.max(scores, 1))
+        alpha = tl.math.exp2(max_value - next_max)
+        probabilities = tl.math.exp2(scores - next_max[:, None])
+        p_cast = probabilities.to(v_even.dtype)
+        acc_even = tl.dot(p_cast, v_even, acc_even * alpha[:, None])
+        acc_odd = tl.dot(p_cast, v_odd, acc_odd * alpha[:, None])
+        normalizer = normalizer * alpha + tl.sum(probabilities, 1)
+        max_value = next_max
+    out_row = out + query * so_m + heads[:, None] * so_h + 2 * offs_j[None, :]
+    tl.store(out_row, acc_even / normalizer[:, None], mask=head_mask[:, None])
+    tl.store(out_row + 1, acc_odd / normalizer[:, None], mask=head_mask[:, None])
 
 
 # SR0 varies per batch for the KV-shard scratch slot table; do not recompile on it.
@@ -768,6 +881,135 @@ def _sparse_gqa_decode_split(
 
 
 @triton.jit
+def _sparse_gqa_decode_split_fp4(
+    q,
+    k,
+    v,
+    k_scales,
+    v_scales,
+    req_to_token,
+    row_req,
+    indices,
+    seq_lens,
+    part_out,
+    part_lse,
+    scale,
+    topk,
+    sq_m,
+    sq_h,
+    sk_n,
+    sk_h,
+    sv_n,
+    sv_h,
+    ss_n,
+    ss_h,
+    sr_m,
+    si_m,
+    sp_m,
+    sp_h,
+    sp_s,
+    sl_m,
+    sl_h,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    SPLIT_LEN: tl.constexpr,
+    SCALE_BLOCK: tl.constexpr,
+    UE8M0: tl.constexpr,
+):
+    """``_sparse_gqa_decode_split`` over an FP4 pool (packed E2M1 codes, one
+    scale per ``SCALE_BLOCK`` values; slot stride ``ss_n``, head stride ``ss_h``).
+
+    Byte ``j`` of a row holds dims ``2j`` (low nibble) and ``2j + 1`` (high), so
+    each tile loads its codes row-contiguously and keeps even and odd dims as
+    two half-width operands: ``q.k = q_even.k_even + q_odd.k_odd``, and P.V
+    accumulates the even and odd output dims separately."""
+    HALF: tl.constexpr = HEAD_DIM // 2
+    row = tl.program_id(0).to(tl.int64)
+    group = tl.program_id(1)
+    split = tl.program_id(2)
+    seq_len = tl.load(seq_lens + row)
+    req = tl.load(row_req + row).to(tl.int64)
+    offs_h = tl.arange(0, BLOCK_M)
+    offs_j = tl.arange(0, HALF)
+    head_mask = offs_h < GROUP_SIZE
+    heads = group * GROUP_SIZE + offs_h
+    q_row = q + row * sq_m + heads[:, None] * sq_h + 2 * offs_j[None, :]
+    q_even = tl.load(q_row, mask=head_mask[:, None], other=0.0)
+    q_odd = tl.load(q_row + 1, mask=head_mask[:, None], other=0.0)
+    q_even = (q_even * scale * 1.4426950408).to(q_even.dtype)
+    q_odd = (q_odd * scale * 1.4426950408).to(q_odd.dtype)
+    k_base = k + group * sk_h
+    v_base = v + group * sv_h
+    scale_col = group * ss_h + offs_j // (SCALE_BLOCK // 2)
+    idx_row = indices + row * si_m
+    slot_row = req_to_token + req * sr_m
+    max_value = tl.full([BLOCK_M], -float("inf"), tl.float32)
+    normalizer = tl.zeros([BLOCK_M], tl.float32)
+    acc_even = tl.zeros([BLOCK_M, HALF], tl.float32)
+    acc_odd = tl.zeros([BLOCK_M, HALF], tl.float32)
+    offs_n = tl.arange(0, BLOCK_N)
+    split_start = split * SPLIT_LEN
+    for start in range(0, SPLIT_LEN, BLOCK_N):
+        cols = split_start + start + offs_n
+        position = tl.load(idx_row + cols, mask=cols < topk, other=-1)
+        valid = (position >= 0) & (position < seq_len)
+        slot = tl.load(slot_row + position, mask=valid, other=0).to(tl.int64)
+        k_codes = tl.load(
+            k_base + slot[:, None] * sk_n + offs_j[None, :],
+            mask=valid[:, None],
+            other=0,
+        ).to(tl.int32)
+        v_codes = tl.load(
+            v_base + slot[:, None] * sv_n + offs_j[None, :],
+            mask=valid[:, None],
+            other=0,
+        ).to(tl.int32)
+        k_scale = tl.load(
+            k_scales + slot[:, None] * ss_n + scale_col[None, :],
+            mask=valid[:, None],
+            other=0,
+        )
+        v_scale = tl.load(
+            v_scales + slot[:, None] * ss_n + scale_col[None, :],
+            mask=valid[:, None],
+            other=0,
+        )
+        k_even = dequant_fp4_nibble(k_codes & 15, k_scale, UE8M0).to(q_even.dtype)
+        k_odd = dequant_fp4_nibble(k_codes >> 4, k_scale, UE8M0).to(q_even.dtype)
+        v_even = dequant_fp4_nibble(v_codes & 15, v_scale, UE8M0).to(q_even.dtype)
+        v_odd = dequant_fp4_nibble(v_codes >> 4, v_scale, UE8M0).to(q_even.dtype)
+        scores = tl.dot(q_even, tl.trans(k_even)) + tl.dot(q_odd, tl.trans(k_odd))
+        scores = tl.where(valid[None, :], scores, -float("inf"))
+        next_max = tl.maximum(max_value, tl.max(scores, 1))
+        # A split can start with no visible token; keep exp2 away from -inf - -inf.
+        safe_max = tl.where(next_max == -float("inf"), 0.0, next_max)
+        alpha = tl.math.exp2(max_value - safe_max)
+        probabilities = tl.math.exp2(scores - safe_max[:, None])
+        p_cast = probabilities.to(v_even.dtype)
+        acc_even = tl.dot(p_cast, v_even, acc_even * alpha[:, None])
+        acc_odd = tl.dot(p_cast, v_odd, acc_odd * alpha[:, None])
+        normalizer = normalizer * alpha + tl.sum(probabilities, 1)
+        max_value = next_max
+    has_tokens = normalizer > 0
+    denom = tl.where(has_tokens, normalizer, 1.0)
+    lse = tl.where(has_tokens, max_value + tl.math.log2(denom), -float("inf"))
+    out_row = part_out + row * sp_m + heads[:, None] * sp_h + split * sp_s
+    tl.store(
+        out_row + 2 * offs_j[None, :],
+        acc_even / denom[:, None],
+        mask=head_mask[:, None],
+    )
+    tl.store(
+        out_row + 2 * offs_j[None, :] + 1,
+        acc_odd / denom[:, None],
+        mask=head_mask[:, None],
+    )
+    tl.store(part_lse + row * sl_m + heads * sl_h + split, lse, mask=head_mask)
+
+
+@triton.jit
 def _sparse_gqa_decode_combine(
     part_out,
     part_lse,
@@ -820,6 +1062,10 @@ def sparse_gqa_decode_splitk_triton(
     seq_lens,
     scale,
     num_splits: Optional[int] = None,
+    *,
+    k_scales: Optional[torch.Tensor] = None,
+    v_scales: Optional[torch.Tensor] = None,
+    block_n: int = 64,
 ):
     """Sparse GQA decode / verify over KV-pool slots, split over the selection.
 
@@ -827,7 +1073,10 @@ def sparse_gqa_decode_splitk_triton(
     ``row_req_pool_indices[r]`` that are ``>= 0`` and below ``seq_lens[r]``,
     reading K/V in place (no packed copy). The row's selection is split into
     ``num_splits`` chunks whose partial softmax results one combine pass merges,
-    so a handful of rows still occupy the whole GPU."""
+    so a handful of rows still occupy the whole GPU.
+
+    An FP4 pool passes its packed codes as ``k_cache``/``v_cache`` and their
+    ``k_scales``/``v_scales``; tiles are dequantized as they are loaded."""
     rows, num_q_heads, head_dim = q.shape
     num_kv_heads = k_cache.shape[1]
     group_size = num_q_heads // num_kv_heads
@@ -838,7 +1087,6 @@ def sparse_gqa_decode_splitk_triton(
     assert indices.ndim == 2 and indices.stride(-1) == 1
     assert req_to_token.stride(-1) == 1
     assert q.stride(-1) == 1 and k_cache.stride(-1) == 1 and v_cache.stride(-1) == 1
-    block_n = 64
     num_tiles = triton.cdiv(topk, block_n)
     if num_splits is None:
         num_splits = triton.cdiv(_DECODE_SPLIT_TARGET_PROGRAMS, rows * num_kv_heads)
@@ -853,39 +1101,82 @@ def sparse_gqa_decode_splitk_triton(
     part_lse = torch.empty(
         (rows, num_q_heads, num_splits), dtype=torch.float32, device=q.device
     )
-    _sparse_gqa_decode_split[(rows, num_kv_heads, num_splits)](
-        q,
-        k_cache,
-        v_cache,
-        req_to_token,
-        row_req_pool_indices,
-        indices,
-        seq_lens,
-        part_out,
-        part_lse,
-        scale,
-        topk,
-        q.stride(0),
-        q.stride(1),
-        k_cache.stride(0),
-        k_cache.stride(1),
-        v_cache.stride(0),
-        v_cache.stride(1),
-        req_to_token.stride(0),
-        indices.stride(0),
-        part_out.stride(0),
-        part_out.stride(1),
-        part_out.stride(2),
-        part_lse.stride(0),
-        part_lse.stride(1),
-        GROUP_SIZE=group_size,
-        BLOCK_M=max(16, triton.next_power_of_2(group_size)),
-        BLOCK_N=block_n,
-        HEAD_DIM=head_dim,
-        SPLIT_LEN=tiles_per_split * block_n,
-        num_warps=4,
-        num_stages=1,
-    )
+    if k_scales is not None:
+        k_scales, v_scales, scale_block, ue8m0 = _fp4_scale_args(k_scales, v_scales)
+        assert k_scales.stride() == v_scales.stride() and k_scales.stride(-1) == 1
+        _sparse_gqa_decode_split_fp4[(rows, num_kv_heads, num_splits)](
+            q,
+            k_cache,
+            v_cache,
+            k_scales,
+            v_scales,
+            req_to_token,
+            row_req_pool_indices,
+            indices,
+            seq_lens,
+            part_out,
+            part_lse,
+            scale,
+            topk,
+            q.stride(0),
+            q.stride(1),
+            k_cache.stride(0),
+            k_cache.stride(1),
+            v_cache.stride(0),
+            v_cache.stride(1),
+            k_scales.stride(0),
+            k_scales.stride(1),
+            req_to_token.stride(0),
+            indices.stride(0),
+            part_out.stride(0),
+            part_out.stride(1),
+            part_out.stride(2),
+            part_lse.stride(0),
+            part_lse.stride(1),
+            GROUP_SIZE=group_size,
+            BLOCK_M=max(16, triton.next_power_of_2(group_size)),
+            BLOCK_N=block_n,
+            HEAD_DIM=head_dim,
+            SPLIT_LEN=tiles_per_split * block_n,
+            SCALE_BLOCK=scale_block,
+            UE8M0=ue8m0,
+            num_warps=4,
+            num_stages=1,
+        )
+    else:
+        _sparse_gqa_decode_split[(rows, num_kv_heads, num_splits)](
+            q,
+            k_cache,
+            v_cache,
+            req_to_token,
+            row_req_pool_indices,
+            indices,
+            seq_lens,
+            part_out,
+            part_lse,
+            scale,
+            topk,
+            q.stride(0),
+            q.stride(1),
+            k_cache.stride(0),
+            k_cache.stride(1),
+            v_cache.stride(0),
+            v_cache.stride(1),
+            req_to_token.stride(0),
+            indices.stride(0),
+            part_out.stride(0),
+            part_out.stride(1),
+            part_out.stride(2),
+            part_lse.stride(0),
+            part_lse.stride(1),
+            GROUP_SIZE=group_size,
+            BLOCK_M=max(16, triton.next_power_of_2(group_size)),
+            BLOCK_N=block_n,
+            HEAD_DIM=head_dim,
+            SPLIT_LEN=tiles_per_split * block_n,
+            num_warps=4,
+            num_stages=1,
+        )
     _sparse_gqa_decode_combine[(rows, num_q_heads)](
         part_out,
         part_lse,
@@ -1002,6 +1293,45 @@ def sparse_gqa_paged_prefill_triton(
     # rows wastes half the MMA (4096-row chunk at 45K context: 50 -> 40 ms,
     # bit-identical).
     block_m = max(8 if _is_xpu else 16, triton.next_power_of_2(group_size))
+    if fp4:
+        # B70, TP1 4096-row chunk at 64K over MXFP4: 62 ms, vs 147 ms for the
+        # generic kernel's per-dim gather (and 74 ms over a BF16 pool).
+        assert q.stride(-1) == 1 and out.stride(-1) == 1 and k_cache.stride(-1) == 1
+        assert k_scales.stride() == v_scales.stride()
+        _sparse_gqa_chunk_prefill_fp4[(max_q, num_entries * num_kv_heads)](
+            q,
+            k_cache,
+            v_cache,
+            k_scales,
+            v_scales,
+            out,
+            slots,
+            cu_q,
+            kv_lens,
+            scale,
+            topk,
+            q.stride(0),
+            q.stride(1),
+            k_cache.stride(0),
+            k_cache.stride(1),
+            v_cache.stride(0),
+            v_cache.stride(1),
+            k_scales.stride(0),
+            k_scales.stride(1),
+            out.stride(0),
+            out.stride(1),
+            slots.stride(0),
+            NUM_KV_HEADS=num_kv_heads,
+            GROUP_SIZE=group_size,
+            BLOCK_M=block_m,
+            BLOCK_N=16,
+            HEAD_DIM=head_dim,
+            SCALE_BLOCK=scale_block,
+            UE8M0=ue8m0,
+            num_warps=4,
+            num_stages=2,
+        )
+        return out
     block_n, warps, stages = _get_best_config(total_q)
     _sparse_gqa_chunk_prefill[(max_q, num_entries * num_kv_heads)](
         q,

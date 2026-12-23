@@ -1,9 +1,9 @@
 """MXFP4 (block-32 UE8M0) QSA KV cache and FP8 QSA indexer keys on XPU.
 
 Covers the MXFP4 store/dequant kernels against the torch reference, the QSA
-readers that dequantize the pool while loading (decode gather, prefill pack and
-paged chunk prefill) against BF16 attention, and the FP8 indexer's top-k overlap
-with the BF16 indexer.
+readers that dequantize the pool while loading (decode gather, split-K decode,
+prefill pack and paged chunk prefill) against BF16 attention, and the FP8
+indexer's top-k overlap with the BF16 indexer.
 """
 
 import unittest
@@ -25,7 +25,9 @@ def _kv(tokens: int, seed: int) -> torch.Tensor:
     gen = torch.Generator(device=DEV).manual_seed(seed)
     x = torch.randn(tokens, HEADS, DIM, device=DEV, generator=gen)
     # Per-channel spread plus a few outlier channels, as in real K/V.
-    x *= torch.logspace(-2, 1, DIM, device=DEV)[torch.randperm(DIM, device=DEV)]
+    x *= torch.logspace(-2, 1, DIM, device=DEV)[
+        torch.randperm(DIM, device=DEV, generator=gen)
+    ]
     x[0, 0, :32] = 0  # an all-zero block
     x[-1, 1, 32:64] *= 1e-30  # a block below the smallest normal UE8M0 scale
     return x.to(torch.bfloat16)
@@ -207,8 +209,11 @@ class TestMXFP4QSAReaders(CustomTestCase):
         same_values = self._paged(self.k_deq, self.v_deq)
         unquantized = self._paged(self.k_raw, self.v_raw)
         _finite(self, out)
-        # In-kernel dequant reads the same values as a BF16 pool holding them.
-        torch.testing.assert_close(out, same_values, rtol=0, atol=0)
+        # In-kernel dequant reads the same values as a BF16 pool holding them;
+        # the FP4 kernel sums q.k over even and odd dims separately, so the two
+        # agree to BF16 rounding (channel scales reach 10, so atol is BF16's
+        # step at about 0.1).
+        torch.testing.assert_close(out, same_values, rtol=1.6e-2, atol=1e-3)
         # Against unquantized BF16 attention, MXFP4 (power-of-two scales over 32
         # values) stays within 2x the error of the model's own per-16 E4M3 FP4
         # recipe (``fp4_e4m3_block16``).
@@ -270,6 +275,77 @@ class TestMXFP4QSAReaders(CustomTestCase):
         _finite(self, *outs[0])
         torch.testing.assert_close(outs[0][0], outs[1][0], rtol=0, atol=0)
         torch.testing.assert_close(outs[0][1], outs[1][1], rtol=0, atol=0)
+
+    def test_split_decode(self):
+        """Split-K decode/verify over the FP4 pool (both scale recipes) matches
+        the same split-K over a BF16 pool holding the dequantized values."""
+        from sglang.kernels.ops.quantization.fp4_compressed_kv import (
+            store_compressed_kv_fp4,
+        )
+        from sglang.srt.layers.attention.qsa.sparse_attn import (
+            sparse_gqa_decode_splitk_triton,
+        )
+
+        # One decode row per prefill row: its request and its visible prefix.
+        req = torch.repeat_interleave(
+            torch.arange(2, device=DEV, dtype=torch.int32), self.kv_lens.long()
+        )
+        seq = torch.cat(
+            [torch.arange(1, n + 1, device=DEV) for n in self.kv_lens.tolist()]
+        ).int()
+        size = self.k_raw.shape[0]
+        all_slots = torch.arange(size, device=DEV)
+        for ue8m0, scale_block in ((True, 32), (False, 16)):
+            pools = []
+            for x in (self.k_raw, self.v_raw):
+                codes = torch.zeros(
+                    size, HEADS, DIM // 2, dtype=torch.uint8, device=DEV
+                )
+                scales = torch.zeros(
+                    size, HEADS, DIM // scale_block, dtype=torch.uint8, device=DEV
+                )
+                store_compressed_kv_fp4(x, all_slots, codes, scales, ue8m0=ue8m0)
+                if ue8m0:
+                    scales = scales.view(torch.float8_e8m0fnu)
+                pools.append((codes, scales, _dequant(codes, scales).bfloat16()))
+            (k_codes, k_scales, k_deq), (v_codes, v_scales, v_deq) = pools
+            for num_splits in (1, 4, 64):
+                with self.subTest(ue8m0=ue8m0, num_splits=num_splits):
+                    out = sparse_gqa_decode_splitk_triton(
+                        self.q,
+                        k_codes,
+                        v_codes,
+                        self.slot_table,
+                        req,
+                        self.indices,
+                        seq,
+                        DIM**-0.5,
+                        num_splits,
+                        k_scales=k_scales,
+                        v_scales=v_scales,
+                        block_n=16,
+                    )
+                    same_values = sparse_gqa_decode_splitk_triton(
+                        self.q,
+                        k_deq,
+                        v_deq,
+                        self.slot_table,
+                        req,
+                        self.indices,
+                        seq,
+                        DIM**-0.5,
+                        num_splits,
+                        block_n=16,
+                    )
+                    _finite(self, out)
+                    # Same values, different P.V accumulation order: the gap is
+                    # bf16 rounding of P times |V| (up to ~10 here), not the scale.
+                    torch.testing.assert_close(
+                        out,
+                        same_values,
+                        rtol=1.6e-2,
+                        atol=1e-3 * v_deq.abs().max().item(),
+                    )
 
     def test_pack_prefill(self):
         from sglang.srt.layers.attention.qsa.sparse_attn import pack_qsa_prefill_kv

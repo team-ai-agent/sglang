@@ -2851,6 +2851,28 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
             return output.reshape(q.shape[0], -1)
 
+        if _is_xpu and kv_scales is not None:
+            # An FP4 pool on XPU (B70): split-K over the selection, dequantizing
+            # in place, beats compacting into BF16 for the packed decode
+            # (TP1 verify at 64K: 8 rows 0.24 vs 1.30 ms; 1 row 0.08 vs 1.03 ms).
+            rows = q.shape[0]
+            num_kv_heads = k_buffer.shape[1]
+            output = sparse_gqa_decode_splitk_triton(
+                q.contiguous(),
+                k_buffer,
+                v_buffer,
+                self.req_to_token_pool.req_to_token,
+                row_req_pool_indices,
+                topk_indices,
+                metadata.sequence_lengths,
+                layer.scaling,
+                num_splits=min(64, -(-512 // max(1, rows * num_kv_heads))),
+                k_scales=kv_scales[0],
+                v_scales=kv_scales[1],
+                block_n=16,
+            )
+            return output.reshape(q.shape[0], -1)
+
         fa3_decode = _resolve_fa3_sparse_decode()
         if (
             fa3_decode is not None
