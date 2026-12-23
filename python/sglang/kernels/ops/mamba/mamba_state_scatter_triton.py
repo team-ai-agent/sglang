@@ -189,6 +189,40 @@ def _launch_track_mamba_states(
     )
 
 
+def _track_mamba_states_cpu(
+    conv_states: torch.Tensor,
+    ssm_states: torch.Tensor,
+    cache_indices: torch.Tensor,
+    mamba_track_mask: torch.Tensor,
+    mamba_track_indices: torch.Tensor,
+    batch_size: int,
+    check_freed_slots: bool,
+    all_layers: bool = False,
+) -> None:
+    if batch_size == 0:
+        return
+    mask = mamba_track_mask[:batch_size].bool()
+    if not mask.any():
+        return
+    src = cache_indices[:batch_size][mask].long()
+    dst = mamba_track_indices[:batch_size][mask].long()
+    if check_freed_slots:
+        valid = (src >= 0) & (dst >= 0)
+        src, dst = src[valid], dst[valid]
+    if src.numel() == 0:
+        return
+    if all_layers:
+        if conv_states.numel() > 0:
+            conv_states[:, dst] = conv_states[:, src]
+        if ssm_states.numel() > 0:
+            ssm_states[:, dst] = ssm_states[:, src]
+    else:
+        if conv_states.numel() > 0:
+            conv_states[dst] = conv_states[src]
+        if ssm_states.numel() > 0:
+            ssm_states[dst] = ssm_states[src]
+
+
 def track_mamba_states_if_needed(
     conv_states: torch.Tensor,
     ssm_states: torch.Tensor,
@@ -209,6 +243,18 @@ def track_mamba_states_if_needed(
         mamba_track_indices: Indices to track for each batch element [batch_size]
         batch_size: Number of batch elements
     """
+    if conv_states.device.type == "cpu":
+        _track_mamba_states_cpu(
+            conv_states,
+            ssm_states,
+            cache_indices,
+            mamba_track_mask,
+            mamba_track_indices,
+            batch_size,
+            check_freed_slots,
+            all_layers=False,
+        )
+        return
     _launch_track_mamba_states(
         conv_states,
         ssm_states,
@@ -1035,6 +1081,18 @@ def track_mamba_states_all_layers(
     destination indices are shared across layers, so a single launch once
     every layer's state is final is equivalent to the per-layer launches.
     """
+    if conv_states_pool.device.type == "cpu":
+        _track_mamba_states_cpu(
+            conv_states_pool,
+            ssm_states_pool,
+            cache_indices,
+            mamba_track_mask,
+            mamba_track_indices,
+            batch_size,
+            check_freed_slots,
+            all_layers=True,
+        )
+        return
     _launch_track_mamba_states(
         conv_states_pool,
         ssm_states_pool,

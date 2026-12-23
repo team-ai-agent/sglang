@@ -31,6 +31,10 @@ from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
 )
 from sglang.srt.configs.lfm3 import Lfm3Config
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.attention.mamba.causal_conv1d import (
+    causal_conv1d_fn,
+    causal_conv1d_update,
+)
 from sglang.srt.layers.attention.mamba.mamba2_metadata import Mamba2Metadata
 from sglang.srt.layers.layer_boundary import append_stages, declare_attn, declare_ffn
 from sglang.srt.layers.layer_boundary.output import OutputTransform
@@ -504,9 +508,22 @@ class Lfm3ShortConv(nn.Module):
         if proj.shape[0] == 0:
             return proj.new_zeros(0, D)
         if not _use_cute_conv:
+            Bx, C_gate = _lfm3_conv_input_gate(proj)
+            if proj.device.type == "cpu":
+                has_init = _ones_flags(mamba_indices.shape[0], proj.device)
+                y_t = causal_conv1d_fn(
+                    Bx.transpose(0, 1),
+                    self.conv_weight,
+                    self.conv_bias,
+                    query_start_loc=query_start_loc,
+                    cache_indices=mamba_indices,
+                    has_initial_state=has_init,
+                    conv_states=conv_state,
+                    activation=None,
+                )
+                return C_gate * y_t.transpose(0, 1)
             # Torch fallback: form Bx, run the channel-major F.conv1d
             # path on the transpose, then apply the C gate and return token-major.
-            Bx, C_gate = _lfm3_conv_input_gate(proj)
             Bx_t = Bx.transpose(0, 1).contiguous()  # (D, T)
             y_t = self._conv_prefill_torch(
                 Bx_t, conv_state, mamba_indices, query_start_loc
@@ -610,6 +627,17 @@ class Lfm3ShortConv(nn.Module):
         values of that window in place. Other devices use the compiled torch fallback.
         """
         if not _use_cute_conv:
+            if proj.device.type == "cpu":
+                Bx, C_gate = _lfm3_conv_input_gate(proj)
+                y = causal_conv1d_update(
+                    Bx,
+                    conv_state,
+                    self.conv_weight,
+                    self.conv_bias,
+                    activation=None,
+                    conv_state_indices=mamba_indices[: Bx.shape[0]],
+                )
+                return C_gate * y
             return _lfm3_conv_decode_torch(
                 proj, conv_state, self.conv_weight, self.conv_bias, mamba_indices
             )

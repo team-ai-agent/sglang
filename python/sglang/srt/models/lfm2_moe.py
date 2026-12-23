@@ -412,12 +412,20 @@ class Lfm2MoeShortConv(nn.Module):
             )
         else:
             Bx = B_gate * x
-            Bx_t = Bx.transpose(0, 1).contiguous()
+            Bx_t = Bx.transpose(0, 1)
+            if Bx.device.type != "cpu":
+                Bx_t = Bx_t.contiguous()
+            query_start_loc = meta.query_start_loc
+            if query_start_loc is None and Bx.device.type == "cpu":
+                lengths = [0] + list(forward_batch.extend_seq_lens_cpu)
+                query_start_loc = torch.tensor(
+                    lengths, dtype=torch.int32, device=Bx.device
+                ).cumsum(0, dtype=torch.int32)
             conv_out = causal_conv1d_fn(
                 Bx_t,
                 self.conv_weight,
                 self.conv_bias,
-                query_start_loc=meta.query_start_loc,
+                query_start_loc=query_start_loc,
                 cache_indices=meta.cache_indices,
                 has_initial_state=meta.has_initial_state,
                 conv_states=conv_state,

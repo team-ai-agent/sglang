@@ -248,16 +248,50 @@ def shortconv_target_verify(
                 bs, dtype=torch.int32, device=Bx.device
             )
         scratch_rows = conv._intermediate_state_indices[:bs]
-    conv_out = causal_conv1d_update_triton(
-        Bx_reshaped,
-        meta.layer_cache.conv[0],
-        conv.conv_weight,
-        conv.conv_bias,
-        activation=None,
-        conv_state_indices=meta.cache_indices,
-        intermediate_conv_window=meta.layer_cache.intermediate_conv_window[0],
-        intermediate_state_indices=scratch_rows,
-    )
+    if Bx.device.type == "cpu":
+        weight = (
+            conv.conv_weight
+            if conv.conv_weight.dtype == Bx.dtype
+            else conv.conv_weight.to(Bx.dtype)
+        ).contiguous()
+        bias = (
+            None
+            if conv.conv_bias is None
+            else (
+                conv.conv_bias
+                if conv.conv_bias.dtype == Bx.dtype
+                else conv.conv_bias.to(Bx.dtype)
+            ).contiguous()
+        )
+        cache_indices = (
+            meta.cache_indices.to(torch.int32)
+            if meta.cache_indices.dtype != torch.int32
+            else meta.cache_indices
+        )
+        conv_out = torch.ops.sgl_kernel.causal_conv1d_update_cpu(
+            Bx_reshaped,
+            meta.layer_cache.conv[0],
+            weight,
+            bias,
+            False,
+            None,
+            cache_indices,
+            -1,
+            False,
+            meta.layer_cache.intermediate_conv_window[0],
+            scratch_rows.to(torch.int32),
+        )
+    else:
+        conv_out = causal_conv1d_update_triton(
+            Bx_reshaped,
+            meta.layer_cache.conv[0],
+            conv.conv_weight,
+            conv.conv_bias,
+            activation=None,
+            conv_state_indices=meta.cache_indices,
+            intermediate_conv_window=meta.layer_cache.intermediate_conv_window[0],
+            intermediate_state_indices=scratch_rows,
+        )
     return conv_out.transpose(1, 2).reshape(bs * draft_token_num, -1)
 
 
@@ -359,12 +393,20 @@ class Lfm2ShortConv(nn.Module):
             )
         else:
             # Prefill: multiple tokens, use varlen kernel
-            Bx_t = Bx.transpose(0, 1).contiguous()
+            Bx_t = Bx.transpose(0, 1)
+            if Bx.device.type != "cpu":
+                Bx_t = Bx_t.contiguous()
+            query_start_loc = meta.query_start_loc
+            if query_start_loc is None and Bx.device.type == "cpu":
+                lengths = [0] + list(forward_batch.extend_seq_lens_cpu)
+                query_start_loc = torch.tensor(
+                    lengths, dtype=torch.int32, device=Bx.device
+                ).cumsum(0, dtype=torch.int32)
             conv_out = causal_conv1d_fn(
                 Bx_t,
                 self.conv_weight,
                 self.conv_bias,
-                query_start_loc=meta.query_start_loc,
+                query_start_loc=query_start_loc,
                 cache_indices=meta.cache_indices,
                 has_initial_state=meta.has_initial_state,
                 conv_states=conv_state,
