@@ -31,6 +31,10 @@ def fused_sigmoid_gating_delta_rule_update(
     cache_steps: Optional[int] = None,
     retrieve_parent_token: Optional[torch.Tensor] = None,
     lower_bound: Optional[float] = None,
+    # Lossless tuple verify: per draft step (u, k, g) instead of a state snapshot.
+    u_states_buffer: Optional[torch.Tensor] = None,
+    k_states_buffer: Optional[torch.Tensor] = None,
+    g_states_buffer: Optional[torch.Tensor] = None,
 ):
     """
     Fused triton implementation of sigmoid gating delta rule update.
@@ -87,6 +91,9 @@ def fused_sigmoid_gating_delta_rule_update(
     # allocated per-request pitch, which is preserved in stride(0).
     if intermediate_states_buffer is not None:
         cache_stride_steps = intermediate_states_buffer.stride(0) // (HV * K * V)
+    elif u_states_buffer is not None:
+        # The tuple ring keeps the allocated per-request pitch in dim 1.
+        cache_stride_steps = u_states_buffer.shape[1]
     elif cache_steps is not None and cache_steps > 0:
         cache_stride_steps = cache_steps
     else:
@@ -141,6 +148,10 @@ def fused_sigmoid_gating_delta_rule_update(
         CACHE_INTERMEDIATE_STATES=intermediate_states_buffer is not None,
         HAS_EAGLE_TREE_CUSTOM_ATTN_MASK=retrieve_parent_token is not None,
         USE_LOWER_BOUND=lower_bound is not None,
+        u_states_buffer=u_states_buffer,
+        k_states_buffer=k_states_buffer,
+        g_states_buffer=g_states_buffer,
+        CACHE_U_TUPLES=u_states_buffer is not None,
         num_warps=num_warps,
         num_stages=num_stages,
     )

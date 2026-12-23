@@ -28,14 +28,20 @@ from sglang.srt.mem_cache.memory_pool import (
     get_tensor_size_bytes,
     spec_intermediate_bytes_per_req,
 )
-from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.srt.utils import is_xpu
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cuda_ci,
+    register_xpu_ci,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=40, stage="base-b", runner_config="1-gpu-large")
 register_amd_ci(est_time=60, suite="base-b-test-1-gpu-large-amd")
 register_amd_ci(est_time=40, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_xpu_ci(est_time=40, suite="extra-test-1-gpu-xpu")
 
-DEVICE = "cuda"
+DEVICE = "xpu" if is_xpu() else "cuda"
 NUM_LAYERS = 2
 K = V = 128
 CONV_KERNEL = 4
@@ -221,7 +227,7 @@ class TestGdnLosslessVerify(CustomTestCase):
         last, track, track_idx = _accept_pattern(d, sel)
         _commit(stock, last, track_idx, track, req_rows, sel)
         _commit(lossless, last, track_idx, track, req_rows, sel)
-        torch.cuda.synchronize()
+        torch.get_device_module(DEVICE).synchronize()
         return stock, lossless, outs_stock, outs_lossless, before, last, track_idx
 
     def _assert_identical(self, stock, lossless, outs_stock, outs_lossless):
@@ -371,10 +377,11 @@ class TestGdnLosslessVerify(CustomTestCase):
             torch.zeros(4, dtype=torch.int64, device=DEVICE),
             dest_indices=torch.tensor([2, -1, MAMBA_SLOTS + 1, 2], device=DEVICE),
         )
-        torch.cuda.synchronize()
+        torch.get_device_module(DEVICE).synchronize()
         self.assertTrue(torch.equal(c.temporal, snap))
 
     @unittest.skipIf(torch.version.hip is not None, "inline PTX is CUDA-only")
+    @unittest.skipIf(is_xpu(), "PTX rounding helpers build only on CUDA")
     def test_ptx_and_portable_replay_agree(self):
         d = 8
         stock, _, _, _, before, last, _ = self._run_pair(
@@ -412,6 +419,78 @@ class TestGdnLosslessVerify(CustomTestCase):
     def test_rejects_tree_verify(self):
         with self.assertRaises(ValueError):
             _pool(True, 4, 16, 32, torch.float32, topk=2)
+
+
+@unittest.skipUnless(is_xpu(), "the XPU verify wrapper runs only on XPU")
+class TestXpuVerifyWrapperTuples(CustomTestCase):
+    """The XPU target-verify wrapper (its own launch config) writes tuples whose
+    replay equals the per-step state snapshots of the same launch bit for bit."""
+
+    def test_replay_equals_snapshots(self):
+        from sglang.srt.hardware_backend.xpu.kernels.fla.fused_sigmoid_gating_recurrent import (
+            fused_sigmoid_gating_delta_rule_update as xpu_verify,
+        )
+
+        gen = torch.Generator(device=DEVICE).manual_seed(5)
+
+        def randn(*shape, dtype=torch.float32, scale=1.0):
+            x = torch.randn(*shape, generator=gen, device=DEVICE) * scale
+            return x.to(dtype)
+
+        for h, hv in HEADS:
+            for d, n in ((8, 1), (8, 3), (4, 2)):
+                with self.subTest(h=h, hv=hv, d=d, n=n):
+                    q = randn(1, n * d, h, K, dtype=torch.bfloat16)
+                    k = randn(1, n * d, h, K, dtype=torch.bfloat16)
+                    v = randn(1, n * d, hv, V, dtype=torch.bfloat16)
+                    a = randn(n * d, hv, dtype=torch.bfloat16)
+                    b = randn(n * d, hv, dtype=torch.bfloat16)
+                    a_log, dt_bias = randn(hv), randn(hv)
+                    h0 = randn(MAMBA_SLOTS, hv, V, K, scale=0.1)
+                    pool = torch.tensor(SLOTS[:n], dtype=torch.int32, device=DEVICE)
+                    rows = torch.arange(n, dtype=torch.int32, device=DEVICE)
+                    snap = torch.zeros(n, d, hv, V, K, device=DEVICE)
+                    u = torch.zeros(n, d, hv, V, device=DEVICE)
+                    kk = torch.zeros(n, d, hv, K, device=DEVICE)
+                    g = torch.zeros(n, d, hv, device=DEVICE)
+                    xpu_verify(
+                        A_log=a_log,
+                        a=a,
+                        dt_bias=dt_bias,
+                        softplus_beta=1.0,
+                        softplus_threshold=20.0,
+                        q=q,
+                        k=k,
+                        v=v,
+                        b=b,
+                        initial_state_source=h0,
+                        initial_state_indices=pool,
+                        cu_seqlens=torch.arange(
+                            0, n * d + 1, d, dtype=torch.int32, device=DEVICE
+                        ),
+                        use_qk_l2norm_in_kernel=True,
+                        disable_state_update=True,
+                        intermediate_states_buffer=snap,
+                        intermediate_state_indices=rows,
+                        cache_steps=d,
+                        u_states_buffer=u,
+                        k_states_buffer=kk,
+                        g_states_buffer=g,
+                    )
+                    for step in range(d):
+                        states = h0.clone()[None]
+                        hlab._reconstruct_ssm_from_tuples(
+                            states,
+                            u[None],
+                            kk[None],
+                            g[None],
+                            pool.long(),
+                            rows.long(),
+                            torch.full((n,), step, dtype=torch.int32, device=DEVICE),
+                        )
+                        self.assertTrue(
+                            torch.equal(states[0, pool.long()], snap[:, step])
+                        )
 
 
 if __name__ == "__main__":

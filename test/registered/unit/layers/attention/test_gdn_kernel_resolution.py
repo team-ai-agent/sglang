@@ -491,6 +491,7 @@ class TestLosslessVerifyDefault(CustomTestCase):
         for name, kwargs in (
             ("default", {}),
             ("ROCm", dict(platform=dict(is_cuda=False, is_hip=True))),
+            ("XPU", dict(platform=dict(is_cuda=False, is_hip=False, is_xpu=True))),
             # An explicit Triton verify wins over a FlashInfer decode.
             (
                 "explicit triton",
@@ -509,7 +510,11 @@ class TestLosslessVerifyDefault(CustomTestCase):
         for name, kwargs, substituted in (
             ("no speculative decoding", dict(spec=False), None),
             ("not GDN", dict(gdn=False), None),
-            ("other platform", dict(platform=dict(is_cuda=False, is_hip=False)), None),
+            (
+                "other platform",
+                dict(platform=dict(is_cuda=False, is_hip=False, is_xpu=False)),
+                None,
+            ),
             ("tree verify", dict(speculative_eagle_topk=4), None),
             ("replayssm", dict(enable_linear_replayssm=True), None),
             ("replayssm spec", dict(enable_linear_replayssm_spec=True), None),

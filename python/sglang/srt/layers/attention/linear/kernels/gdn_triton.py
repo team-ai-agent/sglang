@@ -326,9 +326,9 @@ class TritonGDNKernel(LinearAttnKernelBase):
             or k_states_buffer is not None
             or g_states_buffer is not None
         ):
-            if is_cpu() or is_npu() or is_xpu():
+            if is_cpu() or is_npu():
                 raise NotImplementedError(
-                    "Lossless GDN verification is not supported on CPU, NPU, or XPU"
+                    "Lossless GDN verification is not supported on CPU or NPU"
                 )
             tuple_args = {
                 "u_states_buffer": u_states_buffer,

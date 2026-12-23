@@ -77,7 +77,11 @@ _validate_mamba_replay_state_indices = (
 # on ROCm (the AMDGPU backend rejects the "f" register constraint), so HIP builds
 # use the portable form: a separate rounded multiply feeding an explicit fma.
 # Both are bit-exact against the verify kernel (H100 and MI325X).
-_REPLAY_USE_PTX = torch.version.hip is None
+# Intel's IGC contracts the verify's ``b_h *= exp(g); b_h += b_k * b_v`` into
+# fma(h, exp(g), k * v), so XPU replays fold the decay into the fma instead
+# (bit-exact against the XPU verify kernel); PTX does not exist there either.
+_REPLAY_FUSE_DECAY = getattr(torch.version, "xpu", None) is not None
+_REPLAY_USE_PTX = torch.version.hip is None and not _REPLAY_FUSE_DECAY
 _FULL_CG_PREFILL_MODES = (ForwardMode.EXTEND, ForwardMode.MIXED)
 
 
@@ -1596,10 +1600,13 @@ def _fma_rn_f32(left, right, addend):
 
 
 @triton.jit
-def _decay_rank1_update(h, e, k, u, USE_PTX: tl.constexpr):
+def _decay_rank1_update(h, e, k, u, USE_PTX: tl.constexpr, FUSE_DECAY: tl.constexpr):
     """h * e (rounded) + k * u (one fma), exactly like target verify's
-    ``b_h *= exp(g); ...; b_h += b_k * b_v``."""
-    if USE_PTX:
+    ``b_h *= exp(g); ...; b_h += b_k * b_v``; with ``FUSE_DECAY``, k * u
+    (rounded) + h * e (one fma), as IGC compiles the verify."""
+    if FUSE_DECAY:
+        return tl.fma(h, e, k * u)
+    elif USE_PTX:
         decayed = _mul_rn_f32(h, e)
         return _fma_rn_f32(k, u, decayed)
     else:
@@ -1628,6 +1635,7 @@ def _recon_kernel(
     BK: tl.constexpr,
     NVB: tl.constexpr,
     USE_PTX: tl.constexpr,
+    FUSE_DECAY: tl.constexpr,
     s_l,
     s_slot,
     s_hv,
@@ -1697,7 +1705,9 @@ def _recon_kernel(
         ).to(tl.float32)
         # A single algebraic expression contracts a different multiply into
         # FMA on CUDA and creates 1-2 ULP drift. Mirror target verify exactly.
-        updated = _decay_rank1_update(h, tl.exp(g), k[None, :], u[:, None], USE_PTX)
+        updated = _decay_rank1_update(
+            h, tl.exp(g), k[None, :], u[:, None], USE_PTX, FUSE_DECAY
+        )
         h = tl.where(active, updated, h)
     tl.store(ssm_ptr + d_off, h.to(ssm_ptr.dtype.element_ty), mask=m)
 
@@ -1750,6 +1760,7 @@ def _reconstruct_ssm_from_tuples(
         BK,
         NVB,
         _REPLAY_USE_PTX if use_ptx is None else use_ptx,
+        _REPLAY_FUSE_DECAY and use_ptx is None,
         *ssm_states.stride(),
         *u_cache.stride(),
         *k_cache.stride(),

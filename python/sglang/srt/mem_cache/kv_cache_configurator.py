@@ -4163,14 +4163,15 @@ class KVCacheConfigurator:
 
         The tuple replay is bit-identical to the snapshot verify, so it is used
         wherever it is supported: a GDN hybrid model verifying a linear draft
-        chain with the Triton verify kernel on CUDA or ROCm. Everything else
+        chain with the Triton verify kernel on CUDA, ROCm or XPU. Everything else
         (tree verify, KDA, ReplaySSM, unified memory, ragged verify, FlashInfer
         verify, the AMD monokernel, other platforms) keeps the full-state
         snapshots.
         """
         if self.hybrid_gdn_config is None or self.spec_algorithm.is_none():
             return False
-        if not (get_platform().is_cuda or get_platform().is_hip):
+        platform = get_platform()
+        if not (platform.is_cuda or platform.is_hip or platform.is_xpu):
             return False
         from sglang.srt.speculative.ragged_verify import (
             RaggedVerifyMode,
