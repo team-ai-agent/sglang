@@ -178,18 +178,20 @@ class TestXPUFp8W8A16Linear(CustomTestCase):
         self.assertEqual(tuple(out.shape), (2, 5, 256))
         self.assertLess(_rel_err(out, F.linear(x, weight)), 0.05)
 
-    def test_unsupported_layer_keeps_existing_path(self):
-        # Linear-attention gate projections (N = 32) do not fit the kernel.
+    def test_unsupported_online_layer_keeps_bf16(self):
+        # Linear-attention gate projections (N = 32) do not fit the kernel. Online
+        # quantization keeps their BF16 weights: W8A8 is slower and less accurate.
         weight = torch.randn(32, 2048, dtype=torch.bfloat16, device=DEV) * 0.02
         layer = _make_layer(weight.clone())
         method = _method()
         method.process_weights_after_loading(layer)
         self.assertFalse(layer.xpu_fp8_w8a16)
+        self.assertEqual(layer.weight.dtype, torch.bfloat16)
+        torch.testing.assert_close(layer.weight, weight, rtol=0, atol=0)
 
-        x = torch.randn(4, 2048, dtype=torch.bfloat16, device=DEV)
-        # Same weight preparation and GEMM as Fp8LinearMethod.
-        reference = _w8a8_method().apply(layer, x)
-        torch.testing.assert_close(method.apply(layer, x), reference)
+        for shape in ((4, 2048), (2, 3, 2048)):
+            x = torch.randn(*shape, dtype=torch.bfloat16, device=DEV)
+            torch.testing.assert_close(method.apply(layer, x), F.linear(x, weight))
 
     def test_block_checkpoint_uses_stored_weights(self):
 

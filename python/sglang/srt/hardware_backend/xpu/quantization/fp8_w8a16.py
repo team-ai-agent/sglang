@@ -9,7 +9,8 @@ on every other device ``Fp8LinearMethod`` keeps its W8A8 path.
 ``Fp8LinearMethod`` prepares the weights as usual (per-channel FP8 weights for
 online quantization, the checkpoint's FP8 weights and 128x128 block scales for
 block-FP8); these helpers only check each layer and run the GEMM. Layers the
-kernel does not take keep the W8A8 path.
+kernel does not take keep the W8A8 path, or under online quantization their
+BF16 weights.
 """
 
 from __future__ import annotations
@@ -47,6 +48,20 @@ def xpu_fp8_w8a16_enabled(quant_config) -> bool:
         and not quant_config.use_mxfp8
         and quant_config.activation_scheme == "dynamic"
         and _fp8_linear_supported_on_device()
+    )
+
+
+def xpu_fp8_w8a16_keeps_bf16(layer: Module) -> bool:
+    """Online quantization only: whether a BF16 layer stays BF16 because the kernel
+    does not take its shape. Without an FP8 matrix engine the W8A8 fallback is
+    both slower and less accurate than the BF16 weight it would replace."""
+    from sgl_kernel import fp8_linear_supported
+
+    weight = layer.weight
+    return not (
+        weight.dtype == torch.bfloat16
+        and weight.dim() == 2
+        and fp8_linear_supported(*weight.shape, block_scale=False)
     )
 
 

@@ -172,6 +172,7 @@ if _is_xpu:
         apply_xpu_fp8_w8a16_linear,
         prepare_xpu_fp8_w8a16_layer,
         xpu_fp8_w8a16_enabled,
+        xpu_fp8_w8a16_keeps_bf16,
     )
 # gfx942 (MI300) has no MX matmul HW; MXFP8 checkpoints are converted to
 # block-fp8 [128,128] at load and run through the native block-fp8 kernels.
@@ -1370,6 +1371,10 @@ class Fp8LinearMethod(LinearMethodBase):
 
             # If checkpoint not serialized fp8, quantize the weights.
             if not self.is_checkpoint_fp8_serialized:
+                if _is_xpu and self.use_xpu_w8a16 and xpu_fp8_w8a16_keeps_bf16(layer):
+                    layer.xpu_fp8_w8a16 = False
+                    layer.xpu_keeps_bf16 = True
+                    return
                 if (
                     self.cutlass_fp8_supported
                     or _is_xpu
@@ -1546,8 +1551,11 @@ class Fp8LinearMethod(LinearMethodBase):
                 bias=bias,
             )
 
-        if _is_xpu and self.use_xpu_w8a16 and layer.xpu_fp8_w8a16:
-            return apply_xpu_fp8_w8a16_linear(layer, x, bias, self.block_quant)
+        if _is_xpu and self.use_xpu_w8a16:
+            if layer.xpu_fp8_w8a16:
+                return apply_xpu_fp8_w8a16_linear(layer, x, bias, self.block_quant)
+            if getattr(layer, "xpu_keeps_bf16", False):
+                return F.linear(x, layer.weight, bias)
 
         if _is_hip and self.block_fp8_as_mxfp8 and self.mxfp8_dense_backend.is_gfx95():
             return fp8_hip.apply_dense(self, layer, x, bias)
