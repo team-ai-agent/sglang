@@ -2075,6 +2075,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         token_type_ids: Optional[List[int]] = None,
     ) -> None:
         """Validates the input and requested token counts against the request length limits."""
+        if isinstance(obj, GenerateReqInput) and not self.is_generation:
+            raise ValueError(
+                "This model does not support text generation. "
+                "For embeddings, use /encode or /v1/embeddings instead."
+            )
         if get_exec().features.enable_encoder_swa_bounded_replay:
             if obj.image_data is not None and not get_platform().is_cuda:
                 raise ValueError(
