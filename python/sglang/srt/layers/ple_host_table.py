@@ -237,6 +237,26 @@ class PleFileRssTrimmer:
         self._stop.set()
 
 
+# Pinned blocks at least this large are allocated at their exact size on XPU.
+_XPU_PINNED_ROUND_THRESHOLD_MB = 1024
+
+
+def _exempt_large_xpu_pinned_blocks_from_rounding() -> None:
+    """Stop the host caching allocator from rounding the PLE table up to a power
+    of two on XPU.
+
+    The rounding turns a single-rank table of 19.1 GiB (TP1) into a 32 GiB host
+    allocation, which Level Zero rejects. A table is allocated once, so caching
+    reuse gains nothing from the rounding. An explicit
+    ``pinned_max_round_threshold_mb`` in ``PYTORCH_ALLOC_CONF`` is kept.
+    """
+    if "pinned_max_round_threshold_mb" in os.environ.get("PYTORCH_ALLOC_CONF", ""):
+        return
+    set_settings = getattr(torch._C, "_accelerator_setAllocatorSettings", None)
+    if set_settings is not None:
+        set_settings(f"pinned_max_round_threshold_mb:{_XPU_PINNED_ROUND_THRESHOLD_MB}")
+
+
 def allocate_ple_host_table(
     shape: Sequence[int],
     dtype: torch.dtype,
@@ -262,6 +282,8 @@ def allocate_ple_host_table(
                 if table is not None:
                     return table
             return _alloc_cuda_host_table(tuple(shape), dtype)
+        if torch.version.xpu is not None:
+            _exempt_large_xpu_pinned_blocks_from_rounding()
         return torch.empty(tuple(shape), dtype=dtype, device="cpu", pin_memory=True)
 
     numel = 1
