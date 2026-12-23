@@ -9,7 +9,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import logging
-from typing import TYPE_CHECKING, ContextManager, Optional
+from typing import TYPE_CHECKING, Callable, ContextManager, Optional
 
 import torch
 from torch import nn
@@ -189,6 +189,9 @@ def refresh_draft_lm_head_from_target(
     head: nn.Module,
     target_model: nn.Module,
     hot_token_id: torch.Tensor | None,
+    refresh_head: Callable[[nn.Module, torch.Tensor], None] = (
+        refresh_nvfp4_draft_lm_head
+    ),
 ) -> None:
     """Re-quantize the draft copy from the target's current head, hot rows only if mapped."""
     from sglang.srt.speculative.pp_draft_embedding import (
@@ -200,4 +203,4 @@ def refresh_draft_lm_head_from_target(
     _, weight = resolve_target_embed_and_head(target_model)
     if hot_token_id is not None:
         weight = weight[hot_token_id]
-    refresh_nvfp4_draft_lm_head(head, weight)
+    refresh_head(head, weight)
