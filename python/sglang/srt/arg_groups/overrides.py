@@ -2418,7 +2418,7 @@ def _gguf_quantization(view: Any) -> dict:
 
 @register_post_process
 def _dllm_attention_backend(view: Any) -> dict:
-    if view.dllm_algorithm is None:
+    if view.dllm_algorithm is None or view.device == "cpu":
         return {}
     from sglang.srt.dllm.algorithm import get_algorithm_cls
 
@@ -2455,7 +2455,11 @@ def _dllm_attention_backend(view: Any) -> dict:
                 "Attention backend is overridden to 'ascend' when running on NPU for diffusion LLM inference."
             )
             return {"attention_backend": "ascend"}
-    elif view.cuda_graph_config.decode.backend != Backend.DISABLED:
+    elif (
+        view.device == "cuda"
+        and get_platform().is_cuda
+        and view.cuda_graph_config.decode.backend != Backend.DISABLED
+    ):
         if view.attention_backend != "flashinfer":
             logger.warning(
                 "Attention backend is set to flashinfer because of enabling cuda graph in diffusion LLM inference"

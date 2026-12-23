@@ -4,9 +4,18 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from sglang.srt.arg_groups.dllm_hook import handle_dllm_inference
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.arg_groups.platform_hook import handle_cpu_backends
 from sglang.srt.arg_groups.validation_hook import validate_ib_devices
+from sglang.srt.dllm.config import DllmConfig
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    CudaGraphConfig,
+    Phase,
+    PhaseConfig,
+)
+from sglang.srt.runtime_context import override_platform
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -44,6 +53,119 @@ class TestServerArgsCPUBackend(CustomTestCase):
             resolution_result(server_args, "attention_backend"), "intel_amx"
         )
         self.assertEqual(resolution_result(server_args, "sampling_backend"), "pytorch")
+
+
+class TestServerArgsDllmBackend(CustomTestCase):
+    def _resolve(self, **kwargs):
+        args = ServerArgs(
+            **(
+                dict(
+                    model_path="dummy",
+                    device="cpu",
+                    dllm_algorithm="JointThreshold",
+                    disable_overlap_schedule=True,
+                    page_size=32,
+                    cuda_graph_config=CudaGraphConfig(
+                        decode=PhaseConfig(backend=Backend.FULL, bs=[1, 2]),
+                        prefill=PhaseConfig(backend=Backend.FULL, bs=[32, 64]),
+                    ),
+                )
+                | kwargs
+            )
+        )
+        config = DllmConfig(
+            algorithm=args.dllm_algorithm,
+            algorithm_config={},
+            block_size=32,
+            mask_id=156895,
+            max_running_requests=1,
+        )
+        with patch.object(DllmConfig, "from_server_args", return_value=config):
+            handle_cpu_backends(args)
+            handle_dllm_inference(args)
+        return args
+
+    @patch("sglang.srt.arg_groups.platform_hook.is_host_cpu_arm64", return_value=False)
+    def test_cpu_dllm_preserves_default_backend(self, _mock_is_arm64):
+        for algorithm in ("LowConfidence", "JointThreshold"):
+            with self.subTest(algorithm=algorithm):
+                args = self._resolve(dllm_algorithm=algorithm)
+                self.assertEqual(
+                    resolution_result(args, "attention_backend"), "intel_amx"
+                )
+                self.assertEqual(resolution_result(args, "sampling_backend"), "pytorch")
+
+    def test_cpu_dllm_preserves_explicit_backends(self):
+        for backend in ("intel_amx", "torch_native"):
+            with self.subTest(backend=backend):
+                args = self._resolve(
+                    attention_backend=backend,
+                    prefill_attention_backend=backend,
+                    decode_attention_backend=backend,
+                )
+                for field in (
+                    "attention_backend",
+                    "prefill_attention_backend",
+                    "decode_attention_backend",
+                ):
+                    self.assertEqual(resolution_result(args, field), backend)
+
+    def test_cpu_dllm_disables_both_graph_phases(self):
+        args = self._resolve(attention_backend="intel_amx")
+        config = resolution_result(args, "cuda_graph_config")
+        for phase in Phase.ALL:
+            self.assertEqual(getattr(config, phase).backend, Backend.DISABLED)
+        self.assertEqual(config.decode.bs, [1, 2])
+        self.assertEqual(config.prefill.bs, [32, 64])
+
+    def test_cpu_dllm_respects_cpu_device_on_accelerator_host(self):
+        for platform in ("is_cuda", "is_hip", "is_npu"):
+            facts = dict(is_cuda=False, is_hip=False, is_npu=False)
+            facts[platform] = True
+            with self.subTest(platform=platform), override_platform(**facts):
+                args = self._resolve(attention_backend="intel_amx")
+                self.assertEqual(
+                    resolution_result(args, "attention_backend"), "intel_amx"
+                )
+                self.assertEqual(
+                    resolution_result(args, "cuda_graph_config").decode.backend,
+                    Backend.DISABLED,
+                )
+
+    def test_cuda_dllm_keeps_flashinfer_graph_requirement(self):
+        with override_platform(is_cuda=True, is_hip=False, is_npu=False):
+            args = self._resolve(device="cuda", attention_backend="fa3")
+        self.assertEqual(resolution_result(args, "attention_backend"), "flashinfer")
+        self.assertEqual(
+            resolution_result(args, "cuda_graph_config").decode.backend, Backend.FULL
+        )
+
+    def test_cuda_dllm_without_graphs_preserves_backend(self):
+        with override_platform(is_cuda=True, is_hip=False, is_npu=False):
+            args = self._resolve(
+                device="cuda",
+                attention_backend="triton",
+                cuda_graph_config=CudaGraphConfig(
+                    decode=PhaseConfig(backend=Backend.DISABLED),
+                    prefill=PhaseConfig(backend=Backend.DISABLED),
+                ),
+            )
+        self.assertEqual(resolution_result(args, "attention_backend"), "triton")
+
+    def test_hip_dllm_keeps_triton_and_disables_graphs(self):
+        with override_platform(is_cuda=False, is_hip=True, is_npu=False):
+            args = self._resolve(device="cuda", attention_backend="fa3")
+        self.assertEqual(resolution_result(args, "attention_backend"), "triton")
+        config = resolution_result(args, "cuda_graph_config")
+        for phase in Phase.ALL:
+            self.assertEqual(getattr(config, phase).backend, Backend.DISABLED)
+
+    def test_non_dllm_cpu_configuration_is_unchanged(self):
+        args = self._resolve(dllm_algorithm=None, attention_backend="intel_amx")
+        self.assertEqual(resolution_result(args, "attention_backend"), "intel_amx")
+        self.assertEqual(
+            resolution_result(args, "cuda_graph_config").decode.backend, Backend.FULL
+        )
 
 
 class TestServerArgsIBDeviceValidation(CustomTestCase):
