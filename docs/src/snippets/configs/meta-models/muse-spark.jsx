@@ -59,7 +59,7 @@ export const config = {
     b200: "lmsysorg/sglang:latest",
     h200: "lmsysorg/sglang:latest",
     mi355x: "lmsysorg/sglang-rocm:muse-spark-open",
-    xeon: "lmsysorg/sglang:muse-spark-1.2-xeon",
+    xeon: "lmsysorg/sglang:v1.0.0-xeon",
     tpu7x: "<public sglang-torchtpu image: TBD>",
   },
   dockerHostNetworkWhen: (s) => ["prefill", "decode"].includes(s.pdMode),
