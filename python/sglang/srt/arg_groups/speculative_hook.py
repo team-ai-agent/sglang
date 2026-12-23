@@ -1492,6 +1492,7 @@ def _draft_kv_ring_unsupported_reason(
         enable_dp_attention=attn_dp_enabled_of(cfg),
         draft_window_size=cfg.speculative_draft_window_size,
         is_cuda=current_platform.is_cuda(),
+        is_xpu=current_platform.is_xpu(),
     )
 
 

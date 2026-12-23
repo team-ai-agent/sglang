@@ -46,7 +46,7 @@ from sglang.srt.runtime_context import (
 
 logger = logging.getLogger(__name__)
 
-DFLASH_MHA_RING_DRAFT_BACKENDS = ("trtllm_mha", "fa3", "fa4")
+DFLASH_MHA_RING_DRAFT_BACKENDS = ("trtllm_mha", "fa3", "fa4", "intel_xpu")
 
 
 def dflash_dcp_mla_draft_backend() -> str:
@@ -80,6 +80,7 @@ def draft_kv_ring_unsupported_reason(
     enable_dp_attention: bool = False,
     draft_window_size: Optional[int] = None,
     is_cuda: bool = True,
+    is_xpu: bool = False,
 ) -> Optional[str]:
     """Why a ring cannot serve this draft, or None. Loads the draft config only
     once the launch flags allow a ring."""
@@ -107,6 +108,7 @@ def draft_kv_ring_unsupported_reason(
             enable_dp_attention=enable_dp_attention,
             draft_window_size=draft_window_size,
             is_cuda=is_cuda,
+            is_xpu=is_xpu,
         )
     if not dflash_draft_reads_rows_by_position(draft_backend, dcp_size):
         return f"draft backend {draft_backend!r} has no window index path"
@@ -145,8 +147,12 @@ def _mha_ring_unsupported_reason(
     enable_dp_attention: bool,
     draft_window_size: Optional[int],
     is_cuda: bool,
+    is_xpu: bool = False,
 ) -> Optional[str]:
-    if not is_cuda:
+    if draft_backend == "intel_xpu":
+        if not is_xpu:
+            return "draft backend 'intel_xpu' reads a paged ring only on XPU"
+    elif not is_cuda:
         return f"draft backend {draft_backend!r} reads a paged ring only on CUDA"
     if draft_backend == "trtllm_mha" and page_size is not None and page_size > 128:
         return f"trtllm_mha splits {page_size}-token pages into 64-token kernel pages"

@@ -210,7 +210,7 @@ class Spec(msgspec.Struct):
             help="(Resolved) A DFLASH draft keeps its KV in a per-request ring of "
             "window + verify-block rows. On for an all-sliding-window MLA draft on "
             "trtllm_mla / cutedsl_mla, for an all-sliding-window MHA draft on "
-            "trtllm_mha / fa3 / fa4, and for the Mistral Large 4 DSpark draft on "
+            "trtllm_mha / fa3 / fa4 (CUDA) or intel_xpu (XPU), and for the Mistral Large 4 DSpark draft on "
             "SM100 with trtllm_mha. Set SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0 "
             "to disable. Under PD, both roles must agree. To enable the ring for "
             "Mistral Large 4, set SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1 on both roles.",

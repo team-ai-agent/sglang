@@ -53,6 +53,7 @@ from sglang.srt.runtime_context import (
 if TYPE_CHECKING:
     from sglang.srt.distributed.parallel_state import GroupCoordinator
     from sglang.srt.model_executor.model_runner import ModelRunner
+    from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
 
 from sgl_kernel import (
     flash_mla_decode,
@@ -322,6 +323,9 @@ class XPUAttentionBackend(AttentionBackend):
     """
 
     supports_prefill_cuda_graph_max_context_size: bool = True
+    # A DFLASH draft's paged KV ring (see dflash_draft_ring.py), set by the worker.
+    _draft_kv_ring: Optional[DFlashDraftKVRing] = None
+    _ring_page_cols: Optional[torch.Tensor] = None
 
     def __init__(
         self,
@@ -829,8 +833,13 @@ class XPUAttentionBackend(AttentionBackend):
                 # verify. Segment queries/keys by the per-request width the
                 # spec_info carries, not the global (mirrors the triton backend).
                 num_tokens_per_req = forward_batch.spec_info.num_tokens_per_req
+                verify_seq_lens = self._ring_seq_lens(
+                    forward_batch.forward_mode,
+                    forward_batch.req_pool_indices,
+                    forward_batch.seq_lens,
+                )
                 metadata.cache_seqlens_int32 = (
-                    forward_batch.seq_lens + num_tokens_per_req
+                    verify_seq_lens + num_tokens_per_req
                 ).to(torch.int32)
                 metadata.max_seq_len_q = num_tokens_per_req
                 metadata.max_seq_len_k = (
@@ -1006,6 +1015,11 @@ class XPUAttentionBackend(AttentionBackend):
             metadata.page_table = (
                 metadata.page_table[:, self.strided_indices] // self.page_size
             )
+
+        if self._draft_kv_ring is not None and metadata.page_table is not None:
+            page_table = torch.empty_like(metadata.page_table, dtype=torch.int32)
+            self._fill_ring_page_table(forward_batch.req_pool_indices, page_table)
+            metadata.page_table = page_table
 
         if self.topk > 1 and (
             forward_batch.forward_mode.is_target_verify()
@@ -2523,7 +2537,7 @@ class XPUAttentionBackend(AttentionBackend):
             self._set_decode_page_metadata(
                 metadata=metadata,
                 req_pool_indices=req_pool_indices,
-                seq_lens=seq_lens,
+                seq_lens=self._ring_seq_lens(forward_mode, req_pool_indices, seq_lens),
                 seq_len_delta=kv_len_offset,
             )
 
@@ -2630,6 +2644,7 @@ class XPUAttentionBackend(AttentionBackend):
         """
         max_seq_pages = (metadata.max_seq_len_k + self.page_size - 1) // self.page_size
         use_swa = self.use_sliding_window_kv_pool
+        ring = self._draft_kv_ring is not None
         normal_decode_set_metadata(
             cache_seqlens_int32=metadata.cache_seqlens_int32,
             cu_seqlens_k=metadata.cu_seqlens_k,
@@ -2644,7 +2659,58 @@ class XPUAttentionBackend(AttentionBackend):
             full_to_swa_index_mapping=(
                 self.token_to_kv_pool.full_to_swa_index_mapping if use_swa else None
             ),
+            skip_page_table=ring,
         )
+        if ring:
+            bs = int(req_pool_indices.numel())
+            self._fill_ring_page_table(req_pool_indices, metadata.page_table[:bs])
+
+    def set_draft_kv_ring(self, ring: DFlashDraftKVRing) -> None:
+        """Read a DFLASH draft's KV from its paged ring: each request's pages
+        repeat over its ring block, and the draft's sliding window keeps every
+        read inside the newest ``rows_per_req`` positions."""
+        if (
+            not ring.paged
+            or self.use_mla
+            or self.use_sliding_window_kv_pool
+            or self.dcp_size > 1
+            or self.topk > 1
+            or self.is_encoder_decoder
+        ):
+            raise ValueError(
+                "XPUAttentionBackend reads only a paged ring on a plain MHA pool "
+                "with topk 1."
+            )
+        self._draft_kv_ring = ring
+        self._ring_page_cols = (
+            torch.arange(self.max_num_pages, device=self.device) % ring.pages_per_req
+        ).to(torch.int32)
+
+    def _ring_seq_lens(
+        self,
+        forward_mode: ForwardMode,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+    ) -> torch.Tensor:
+        # The draft only runs TARGET_VERIFY; other modes (warmup, idle) just
+        # stay inside the ring through its page table.
+        ring = self._draft_kv_ring
+        if ring is None or not forward_mode.is_target_verify():
+            return seq_lens
+        return ring.relative_seq_lens(req_pool_indices, seq_lens)
+
+    def _fill_ring_page_table(
+        self, req_pool_indices: torch.Tensor, page_table: torch.Tensor
+    ) -> None:
+        cols = self._ring_page_cols
+        width = page_table.shape[1]
+        if width > cols.numel():
+            # Eager verify tables can run past max_num_pages by the draft block.
+            cols = (
+                torch.arange(width, device=cols.device)
+                % self._draft_kv_ring.pages_per_req
+            ).to(torch.int32)
+        self._draft_kv_ring.fill_page_table(req_pool_indices, cols[:width], page_table)
 
     def _init_full_cg_prefill_metadata(
         self,

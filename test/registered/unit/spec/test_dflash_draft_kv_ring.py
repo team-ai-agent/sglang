@@ -208,6 +208,21 @@ class TestResolveMHADraftKVRing(CustomTestCase):
         with self.subTest("not cuda"), _switch():
             self._assert_rejected(_mha_args(), draft_cfg=None, cuda=False)
 
+    def test_intel_xpu_ring_only_on_xpu(self):
+        args = _mha_args(speculative_draft_attention_backend="intel_xpu")
+        with (
+            _switch(),
+            patch.object(current_platform, "is_xpu", return_value=True),
+        ):
+            self.assertTrue(self._resolve(args, cuda=False))
+        for name, xpu, cuda in (("cuda", False, True), ("cpu", False, False)):
+            with (
+                self.subTest(name),
+                _switch(),
+                patch.object(current_platform, "is_xpu", return_value=xpu),
+            ):
+                self._assert_rejected(args, draft_cfg=None, cuda=cuda)
+
     def test_mha_rejected_for_drafts_it_does_not_fit(self):
         cases = {
             "mixed": dict(
