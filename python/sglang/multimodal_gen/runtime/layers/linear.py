@@ -475,6 +475,14 @@ class UnquantizedLinearMethod(LinearMethodBase):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if USE_CPU_AMX:
+            if isinstance(layer.weight, DTensor):
+                # FSDP owns the shard storage and gathers the original layout.
+                layer.use_intel_amx_backend = False
+                logger.info_once(
+                    "Skipping CPU AMX weight packing for FSDP/DTensor weights; "
+                    "using unpacked linear."
+                )
+                return
             _amx_process_weight_after_loading(layer, ["weight"])
 
     def apply(

@@ -74,6 +74,11 @@ mis-mapped layout stays numerically correct and silently loses the performance
 
 ## Constraints
 
+- On CPU, `--use-fsdp-inference true` keeps unquantized diffusion linear weights
+  that are DTensors in their original layout and uses unpacked linear dispatch.
+  AMX prepacking is skipped because FSDP owns their shard storage and gathers
+  parameters for each forward. Ordinary non-DTensor CPU weights retain the
+  packed-AMX path. This does not enable other unsupported CPU model operators.
 - `num_attention_heads % tp_size == 0` — TP splits heads at the projections.
 - `(num_attention_heads / tp_size) % ulysses_degree == 0` — Ulysses splits the
   **TP-local** heads. `H % U == 0` alone is not sufficient: 56 heads pass with
