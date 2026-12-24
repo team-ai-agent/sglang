@@ -17,6 +17,10 @@ import triton.language as tl
 from torch import nn
 
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+from sglang.kernels.ops.layernorm.grouped_gemma_rmsnorm_triton import (
+    grouped_gemma_rmsnorm_triton,
+    grouped_gemma_rmsnorm_triton_supported,
+)
 from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
 from sglang.srt.configs.qwen4_exp import (
     QWEN4_MODEL_TYPES,
@@ -726,6 +730,12 @@ class Qwen4ExpPLEGroupedNorm(nn.Module):
             )
 
             return grouped_gemma_rmsnorm(x, self.weight, self._jit_group_size, self.eps)
+        group_size = self.group_size if self.group_size is not None else x.shape[-1]
+        if x.is_xpu and grouped_gemma_rmsnorm_triton_supported(
+            x, self.weight, group_size
+        ):
+            # One Triton kernel for the fp32 torch fallback below, within 1 ulp.
+            return grouped_gemma_rmsnorm_triton(x, self.weight, group_size, self.eps)
         compute_dtype = x.dtype
         x_float = x.float()
         if self.group_size is None:

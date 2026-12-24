@@ -13,6 +13,10 @@ from sglang.kernels.ops.elementwise.hc_triton import (
     hc_mix_prefill_supported,
 )
 from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix, fused_hc_mix_supported
+from sglang.kernels.ops.layernorm.grouped_gemma_rmsnorm_triton import (
+    grouped_gemma_rmsnorm_triton,
+    grouped_gemma_rmsnorm_triton_supported,
+)
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.hc_mix_flydsl import (
@@ -159,6 +163,17 @@ class GroupedGemmaRMSNorm(nn.Module):
             from sgl_kernel import gemma_rmsnorm
 
             return gemma_rmsnorm(x.contiguous(), self.weight, self.variance_epsilon)
+        if (
+            _is_xpu
+            and self.group_size is not None
+            and grouped_gemma_rmsnorm_triton_supported(x, self.weight, self.group_size)
+        ):
+            # Per-branch norm: one Triton kernel for the six fp32 kernels below
+            # (4096 x 4 x 2048 on B70: 2.65 -> 0.28 ms; 1-64 decode rows in an
+            # XPU graph: 15-27 -> 2 us), within 1 ulp.
+            return grouped_gemma_rmsnorm_triton(
+                x, self.weight, self.group_size, self.variance_epsilon
+            )
         input_dtype = x.dtype
         x_float = x.float()
         if self.group_size is None:
