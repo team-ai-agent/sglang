@@ -71,6 +71,10 @@ import { config } from "/src/snippets/configs/zai-org/glm-46v.jsx";
 
 <Deployment config={config} />
 
+<Note>
+  GLM-4.6V-Flash (9B) is available only in BF16. To use the published [FP8 checkpoint](https://huggingface.co/zai-org/GLM-4.6V-FP8), select GLM-4.6V (106B).
+</Note>
+
 ### 3.2 Configuration Tips
 - **TTFT Optimization** : Pass `--mm-feature-transport cuda_ipc` to use CUDA IPC for transferring multimodal features, which significantly improves TTFT. This consumes additional memory and may require adjusting `--mem-fraction-static` and/or `--max-running-requests`. (additional memory is proportional to image size * number of images in current running requests.)
 - **TP=8 Configuration**: When using Tensor Parallelism (TP) of 8, the vision attention's 12 heads cannot be evenly divided. You can resolve this by adding `--mm-enable-dp-encoder` (which the generator above handles automatically).
