@@ -3,6 +3,7 @@ from sgl_kernel import gated_delta_rule, gated_delta_rule_verify
 from sgl_kernel.mamba import causal_conv1d_update_verify_xpu, causal_conv1d_update_xpu
 
 from sglang.kernels.ops.attention.linear.fused_gdn_gating import fused_gdn_gating
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
 
 
@@ -48,6 +49,15 @@ def causal_conv1d_update_xpu_dispatch(
             x, conv_state, weight, bias, activation, **kwargs
         )
     return causal_conv1d_update_xpu(x, conv_state, weight, bias, activation, **kwargs)
+
+
+# The SYCL `gated_delta_rule` prefill walks tokens one at a time (one work-group
+# per head), so its cost grows with the chunk and does not use XMX. From about
+# 512 tokens the Triton chunk algorithm (DPAS tl.dot) is faster on B70: a 4K
+# chunk at 16 V heads takes 9.1 ms per layer recurrent vs 1.9 ms chunked.
+# SGLANG_XPU_GDN_CHUNK_PREFILL_MIN_TOKENS=0 keeps every prefill on the SYCL
+# recurrence.
+_CHUNK_PREFILL_MIN_TOKENS = envs.SGLANG_XPU_GDN_CHUNK_PREFILL_MIN_TOKENS.get()
 
 
 class XpuGDNKernel(TritonGDNKernel):
@@ -111,9 +121,11 @@ class XpuGDNKernel(TritonGDNKernel):
         **kwargs,
     ):
         a, b = kwargs.get("a"), kwargs.get("b")
+        num_tokens = q.numel() // (q.shape[-1] * q.shape[-2])
         if (
             a is None
             or b is None
+            or 0 < _CHUNK_PREFILL_MIN_TOKENS <= num_tokens
             or not kwargs.get("inplace_update", True)
             or kwargs.get("track_state") is not None
             or kwargs.get("needs_track_state", False)

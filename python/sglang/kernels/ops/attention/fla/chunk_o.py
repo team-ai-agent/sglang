@@ -12,7 +12,16 @@ from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
 from sglang.kernels.ops.attention.fla.op import exp, safe_exp
 from sglang.kernels.ops.attention.fla.utils import check_shared_mem, is_nvidia_hopper
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-from sglang.srt.utils import use_gfx115_kernels
+from sglang.srt.utils import is_xpu, use_gfx115_kernels
+
+# Intel Xe2 (B70): BK=128/BV=64 on 4 warps spills ~28 KB/thread even with 256 GRF;
+# BK=32 on 8 warps keeps the tiles in registers (4K-token chunk, 32 heads:
+# 2.85 -> 0.49 ms, bit-identical).
+_O_TILE = (
+    dict(BK=32, BV=64, num_warps=8, num_stages=2)
+    if is_xpu()
+    else dict(BK=128, BV=64, num_warps=4, num_stages=2)
+)
 
 BKV_LIST = [64, 128] if check_shared_mem() else [32, 64]
 NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8]
@@ -322,13 +331,10 @@ def chunk_fwd_o(
             K=K,
             V=V,
             BT=BT,
-            BK=128,
-            BV=64,
             USE_G=g is not None,
             IS_VARLEN=cu_seqlens is not None,
             output_indices=output_indices,
             HAS_OUTPUT_INDICES=output_indices is not None,
-            num_warps=4,
-            num_stages=2,
+            **_O_TILE,
         )
     return o

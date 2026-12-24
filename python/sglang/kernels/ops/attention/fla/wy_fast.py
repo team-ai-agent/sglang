@@ -9,7 +9,15 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
-from sglang.srt.utils import use_gfx115_kernels
+from sglang.srt.utils import is_xpu, use_gfx115_kernels
+
+# Intel Xe2 (B70): BK=BV=64 on 4 warps spills ~10 KB/thread with 256 GRF;
+# BK=BV=32 on 8 warps does not (32 heads: 0.77 -> 0.33 ms, bit-identical).
+_WU_TILE = (
+    dict(BK=32, BV=32, num_warps=8, num_stages=2)
+    if is_xpu()
+    else dict(BK=64, BV=64, num_warps=4, num_stages=3)
+)
 
 
 # @triton.autotune(
@@ -119,8 +127,6 @@ def recompute_w_u_fwd(
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
-    BK = 64
-    BV = 64
     u = torch.empty_like(v)
     w = k.new_empty(B, T, H, K)
     head_major = use_gfx115_kernels()
@@ -141,11 +147,8 @@ def recompute_w_u_fwd(
         K=K,
         V=V,
         BT=BT,
-        BK=BK,
-        BV=BV,
         IS_VARLEN=cu_seqlens is not None,
-        num_warps=4,
-        num_stages=3,
+        **_WU_TILE,
     )
     return w, u
 

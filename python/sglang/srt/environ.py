@@ -381,6 +381,13 @@ class Envs:
     SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4 = EnvBool(False)
     # MTP/EAGLE drafts on XPU read a private FP8 (W8A16) copy of the lm_head.
     SGLANG_DISABLE_XPU_DRAFT_LM_HEAD_FP8 = EnvBool(False)
+    # XPU: QSA chunk prefill over an MXFP4 KV pool runs the transposed
+    # Xe2 DPAS Triton kernel (_sparse_gqa_chunk_prefill_mxfp4_t); False falls
+    # back to the generic FP4 kernel.
+    SGLANG_XPU_QSA_MXFP4_PREFILL_T = EnvBool(True)
+    # XPU: GDN prefill chunks of at least this many tokens take the Triton
+    # chunk algorithm instead of the SYCL recurrence (0: always the SYCL one).
+    SGLANG_XPU_GDN_CHUNK_PREFILL_MIN_TOKENS = EnvInt(512)
     SGLANG_QSA_FP4_KV_NATIVE_DECODE = EnvBool(True)
     # QSA decode / target verify on HIP: split-K sparse attention that reads the
     # selected K/V in place from the pool, instead of packing every row's

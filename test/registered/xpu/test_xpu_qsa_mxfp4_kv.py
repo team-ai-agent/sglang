@@ -213,7 +213,17 @@ class TestMXFP4QSAReaders(CustomTestCase):
         # the FP4 kernel sums q.k over even and odd dims separately, so the two
         # agree to BF16 rounding (channel scales reach 10, so atol is BF16's
         # step at about 0.1).
-        torch.testing.assert_close(out, same_values, rtol=1.6e-2, atol=1e-3)
+        from sglang.srt.layers.attention.qsa import sparse_attn
+
+        if sparse_attn._XPU_MXFP4_PREFILL_T:
+            # The transposed MXFP4 kernel rescales its softmax every 32 tokens,
+            # the BF16-pool kernel every 16: they agree to BF16 rounding of the
+            # probabilities, and match an fp32 reference equally well
+            # (`test_transposed_chunk_prefill_matches_reference`).
+            diff = (out.float() - same_values.float()).norm() / same_values.float().norm()
+            self.assertLess(diff.item(), 1e-3)
+        else:
+            torch.testing.assert_close(out, same_values, rtol=1.6e-2, atol=1e-3)
         # Against unquantized BF16 attention, MXFP4 (power-of-two scales over 32
         # values) stays within 2x the error of the model's own per-16 E4M3 FP4
         # recipe (``fp4_e4m3_block16``).
@@ -230,6 +240,37 @@ class TestMXFP4QSAReaders(CustomTestCase):
             return ((y.float() - ref).norm() / ref.norm()).item()
 
         self.assertLess(rel(out), 2.0 * rel(block16))
+
+    def test_transposed_chunk_prefill_matches_reference(self):
+        """The transposed XPU MXFP4 chunk prefill is as close to an fp32
+        softmax over the dequantized pool as the even/odd kernel it replaces."""
+        from sglang.srt.layers.attention.qsa import sparse_attn
+
+        saved = sparse_attn._XPU_MXFP4_PREFILL_T
+        try:
+            sparse_attn._XPU_MXFP4_PREFILL_T = True
+            new = self._paged(self.k_codes, self.v_codes, self.k_scales, self.v_scales)
+            sparse_attn._XPU_MXFP4_PREFILL_T = False
+            old = self._paged(self.k_codes, self.v_codes, self.k_scales, self.v_scales)
+        finally:
+            sparse_attn._XPU_MXFP4_PREFILL_T = saved
+        _finite(self, new)
+        q, k, v = self.q.float(), self.k_deq.float(), self.v_deq.float()
+        groups = q.shape[1] // k.shape[1]
+        cu = self.cu_q.tolist()
+        rows = [(b, r) for b in range(len(cu) - 1) for r in range(cu[b], cu[b + 1])][::7]
+        err_new = err_old = norm = 0.0
+        for b, r in rows:
+            picked = self.indices[r][self.indices[r] >= 0].long()
+            slots = self.slot_table[b, picked].long()
+            for h in range(k.shape[1]):
+                heads = slice(h * groups, (h + 1) * groups)
+                scores = q[r, heads] @ k[slots, h].T * DIM**-0.5
+                ref = torch.softmax(scores, -1) @ v[slots, h]
+                err_new += (new[r, heads].float() - ref).square().sum().item()
+                err_old += (old[r, heads].float() - ref).square().sum().item()
+                norm += ref.square().sum().item()
+        self.assertLess((err_new / norm) ** 0.5, 1.02 * (err_old / norm) ** 0.5)
 
     def test_compact_kv_gather(self):
         from sglang.srt.layers.attention.qsa.sparse_attn import (

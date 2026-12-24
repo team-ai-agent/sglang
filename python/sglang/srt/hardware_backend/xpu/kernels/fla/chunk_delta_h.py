@@ -25,8 +25,10 @@ CHUNK_SIZE = 64
 # Time is the OUTER loop; K blocks are processed in two inner phases per step:
 #   Phase 1: store h to output, accumulate v_correction = sum_k(w_k @ h_k^T)
 #   Phase 2: update h = gate * h + k^T @ v_gated, save to scratch (initial_state)
+# B70: BV=32 on 16 warps doubles the programs of the sequential chunk loop
+# (32 heads, 4K tokens: 1.13 -> 0.79 ms, bit-identical).
 @triton.autotune(
-    configs=[triton.Config({"BV": 64}, num_warps=8, num_stages=2)],
+    configs=[triton.Config({"BV": 32}, num_warps=16, num_stages=2)],
     key=["H", "K", "V", "BT", "USE_GK", "USE_INITIAL_STATE", "NT_BUCKET"],
     **autotune_cache_kwargs,
 )

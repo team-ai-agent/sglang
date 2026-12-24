@@ -1,5 +1,6 @@
 """Validated sparse GQA operators migrated from the QSA reference branch."""
 
+import os
 from typing import Optional
 
 import torch
@@ -13,6 +14,7 @@ from sglang.kernels.ops.quantization.fp4_compressed_kv import (
     is_ue8m0_scale,
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_xpu
 
 _is_xpu = is_xpu()
@@ -41,6 +43,9 @@ _XPU_CONFIGS = [
     (float("inf"), (16, 2, 2)),
 ]
 _XPU_PACKED_MAX_PROGRAMS = 63
+# Transposed MXFP4 chunk prefill on Xe2 (`_sparse_gqa_chunk_prefill_mxfp4_t`);
+# 0 falls back to `_sparse_gqa_chunk_prefill_fp4`.
+_XPU_MXFP4_PREFILL_T = envs.SGLANG_XPU_QSA_MXFP4_PREFILL_T.get()
 
 
 def _get_best_config(total_q: int):
@@ -479,6 +484,128 @@ def _sparse_gqa_chunk_prefill_fp4(
     out_row = out + query * so_m + heads[:, None] * so_h + 2 * offs_j[None, :]
     tl.store(out_row, acc_even / normalizer[:, None], mask=head_mask[:, None])
     tl.store(out_row + 1, acc_odd / normalizer[:, None], mask=head_mask[:, None])
+
+
+
+@triton.jit
+def _dequant_mxfp4_rows(codes, scales, BLOCK_N: tl.constexpr, HALF: tl.constexpr, NB: tl.constexpr):
+    """Even and odd dims (low and high nibbles) of ``codes`` [BLOCK_N, HALF], each
+    of the ``NB`` per-row UE8M0 ``scales`` covering HALF // NB codes."""
+    width: tl.constexpr = HALF // NB
+    s = tl.reshape(tl.broadcast_to(tl.reshape(scales, [BLOCK_N, NB, 1]), [BLOCK_N, NB, width]), [BLOCK_N, HALF])
+    return (
+        dequant_fp4_nibble(codes & 15, s, True).to(tl.bfloat16),
+        dequant_fp4_nibble(codes >> 4, s, True).to(tl.bfloat16),
+    )
+
+
+@triton.jit
+def _sparse_gqa_chunk_prefill_mxfp4_t(
+    q,
+    k,
+    v,
+    k_scales,
+    v_scales,
+    out,
+    slots,
+    cu_q,
+    kv_lens,
+    scale,
+    topk,
+    sq_m,
+    sq_h,
+    sk_n,
+    sk_h,
+    sv_n,
+    sv_h,
+    ss_n,
+    ss_h,
+    so_m,
+    so_h,
+    si_m,
+    NUM_KV_HEADS: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    SCALE_BLOCK: tl.constexpr,
+):
+    """``_sparse_gqa_chunk_prefill_fp4`` over an MXFP4 pool with both products
+    transposed, for Xe2 DPAS: ``S^T = K.Q^T`` puts the selected tokens on M and
+    ``O^T += V^T.P^T`` puts the head dims on M, with the GQA group padded to
+    ``BLOCK_H`` on N. A chained dot spreads its warps over M only; with the
+    group's 8 heads on M every warp held the whole tile and an 8 x HEAD_DIM fp32
+    accumulator, and spilled even with 256 GRF."""
+    HALF: tl.constexpr = HEAD_DIM // 2
+    NB: tl.constexpr = HEAD_DIM // SCALE_BLOCK
+    query_relative = tl.program_id(0).to(tl.int64)
+    batch_group = tl.program_id(1)
+    group = batch_group % NUM_KV_HEADS
+    batch = batch_group // NUM_KV_HEADS
+    q_start = tl.load(cu_q + batch)
+    q_end = tl.load(cu_q + batch + 1)
+    query = (q_start + query_relative).to(tl.int64)
+    if query >= q_end:
+        return
+    kv_len = tl.load(kv_lens + batch).to(tl.int64)
+    visible = query_relative + kv_len - (q_end - q_start) + 1
+    row_topk = tl.minimum(topk, visible)
+    row_limit = tl.minimum(topk, ((row_topk + BLOCK_N - 1) // BLOCK_N) * BLOCK_N)
+    offs_h = tl.arange(0, BLOCK_H)
+    offs_j = tl.arange(0, HALF)
+    offs_b = tl.arange(0, NB)
+    head_mask = offs_h < GROUP_SIZE
+    heads = group * GROUP_SIZE + offs_h
+    q_col = q + query * sq_m + heads[None, :] * sq_h + 2 * offs_j[:, None]
+    qt_even = tl.load(q_col, mask=head_mask[None, :], other=0.0)
+    qt_odd = tl.load(q_col + 1, mask=head_mask[None, :], other=0.0)
+    qt_even = (qt_even * scale * 1.4426950408).to(tl.bfloat16)
+    qt_odd = (qt_odd * scale * 1.4426950408).to(tl.bfloat16)
+    k_base = k + group * sk_h
+    v_base = v + group * sv_h
+    ks_base = k_scales + group * ss_h
+    vs_base = v_scales + group * ss_h
+    slot_row = slots + query * si_m
+    max_value = tl.full([BLOCK_H], -float("inf"), tl.float32)
+    normalizer = tl.zeros([BLOCK_H], tl.float32)
+    acc_even = tl.zeros([HALF, BLOCK_H], tl.float32)
+    acc_odd = tl.zeros([HALF, BLOCK_H], tl.float32)
+    offs_n = tl.arange(0, BLOCK_N)
+    for start in range(0, row_limit, BLOCK_N):
+        current = start + offs_n
+        token = tl.load(slot_row + current, mask=current < topk, other=-1)
+        valid = token >= 0
+        # 64-bit: slot * sk_n overflows int32 on a pool of a few M tokens.
+        token = token.to(tl.int64)
+        k_codes = tl.load(
+            k_base + token[:, None] * sk_n + offs_j[None, :], mask=valid[:, None], other=0
+        ).to(tl.int32)
+        k_scale = tl.load(
+            ks_base + token[:, None] * ss_n + offs_b[None, :], mask=valid[:, None], other=0
+        )
+        k_even, k_odd = _dequant_mxfp4_rows(k_codes, k_scale, BLOCK_N, HALF, NB)
+        scores = tl.dot(k_even, qt_even)
+        scores = tl.dot(k_odd, qt_odd, scores)
+        scores = tl.where(valid[:, None], scores, -float("inf"))
+        next_max = tl.maximum(max_value, tl.max(scores, 0))
+        alpha = tl.math.exp2(max_value - next_max)
+        probabilities = tl.math.exp2(scores - next_max[None, :])
+        normalizer = normalizer * alpha + tl.sum(probabilities, 0)
+        max_value = next_max
+        v_codes = tl.load(
+            v_base + token[:, None] * sv_n + offs_j[None, :], mask=valid[:, None], other=0
+        ).to(tl.int32)
+        v_scale = tl.load(
+            vs_base + token[:, None] * ss_n + offs_b[None, :], mask=valid[:, None], other=0
+        )
+        v_even, v_odd = _dequant_mxfp4_rows(v_codes, v_scale, BLOCK_N, HALF, NB)
+        p_cast = probabilities.to(tl.bfloat16)
+        acc_even = tl.dot(tl.trans(v_even), p_cast, acc_even * alpha[None, :])
+        acc_odd = tl.dot(tl.trans(v_odd), p_cast, acc_odd * alpha[None, :])
+    inverse = 1.0 / normalizer
+    out_col = out + query * so_m + heads[None, :] * so_h + 2 * offs_j[:, None]
+    tl.store(out_col, acc_even * inverse[None, :], mask=head_mask[None, :])
+    tl.store(out_col + 1, acc_odd * inverse[None, :], mask=head_mask[None, :])
 
 
 # SR0 varies per batch for the KV-shard scratch slot table; do not recompile on it.
@@ -1293,6 +1420,44 @@ def sparse_gqa_paged_prefill_triton(
     # rows wastes half the MMA (4096-row chunk at 45K context: 50 -> 40 ms,
     # bit-identical).
     block_m = max(8 if _is_xpu else 16, triton.next_power_of_2(group_size))
+    if fp4 and ue8m0 and _is_xpu and _XPU_MXFP4_PREFILL_T and q.dtype == torch.bfloat16:
+        # B70, 4096-row chunk over MXFP4 (real top-k at 32K-188K): 57 -> 34 ms
+        # per layer at 2 KV heads, 28.7 -> 17.0 ms at 1; same error vs fp32.
+        assert q.stride(-1) == 1 and out.stride(-1) == 1 and k_cache.stride(-1) == 1
+        assert k_scales.stride() == v_scales.stride() and k_scales.stride(-1) == 1
+        _sparse_gqa_chunk_prefill_mxfp4_t[(max_q, num_entries * num_kv_heads)](
+            q,
+            k_cache,
+            v_cache,
+            k_scales,
+            v_scales,
+            out,
+            slots,
+            cu_q,
+            kv_lens,
+            scale,
+            topk,
+            q.stride(0),
+            q.stride(1),
+            k_cache.stride(0),
+            k_cache.stride(1),
+            v_cache.stride(0),
+            v_cache.stride(1),
+            k_scales.stride(0),
+            k_scales.stride(1),
+            out.stride(0),
+            out.stride(1),
+            slots.stride(0),
+            NUM_KV_HEADS=num_kv_heads,
+            GROUP_SIZE=group_size,
+            BLOCK_H=max(16, triton.next_power_of_2(group_size)),
+            BLOCK_N=32,
+            HEAD_DIM=head_dim,
+            SCALE_BLOCK=scale_block,
+            num_warps=8,
+            num_stages=1,
+        )
+        return out
     if fp4:
         # B70, TP1 4096-row chunk at 64K over MXFP4: 62 ms, vs 147 ms for the
         # generic kernel's per-dim gather (and 74 ms over a BF16 pool).
