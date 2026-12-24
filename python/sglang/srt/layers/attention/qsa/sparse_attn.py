@@ -1,6 +1,6 @@
 """Validated sparse GQA operators migrated from the QSA reference branch."""
 
-import os
+import functools
 from typing import Optional
 
 import torch
@@ -46,6 +46,18 @@ _XPU_PACKED_MAX_PROGRAMS = 63
 # Transposed MXFP4 chunk prefill on Xe2 (`_sparse_gqa_chunk_prefill_mxfp4_t`);
 # 0 falls back to `_sparse_gqa_chunk_prefill_fp4`.
 _XPU_MXFP4_PREFILL_T = envs.SGLANG_XPU_QSA_MXFP4_PREFILL_T.get()
+# MXFP4 chunk prefill of 8-head GQA groups as the sgl-kernel-xpu Xe2 DPAS kernel
+# (`qsa_sparse_prefill_mxfp4`) when the build has it; 0 keeps the Triton kernels.
+_XPU_MXFP4_PREFILL_SYCL = envs.SGLANG_XPU_QSA_MXFP4_PREFILL_SYCL.get()
+
+
+@functools.lru_cache(maxsize=None)
+def _has_xpu_mxfp4_prefill_op() -> bool:
+    try:
+        import sgl_kernel  # noqa: F401
+    except ImportError:
+        return False
+    return hasattr(torch.ops.sgl_kernel, "qsa_sparse_prefill_mxfp4")
 
 
 def _get_best_config(total_q: int):
@@ -486,13 +498,17 @@ def _sparse_gqa_chunk_prefill_fp4(
     tl.store(out_row + 1, acc_odd / normalizer[:, None], mask=head_mask[:, None])
 
 
-
 @triton.jit
-def _dequant_mxfp4_rows(codes, scales, BLOCK_N: tl.constexpr, HALF: tl.constexpr, NB: tl.constexpr):
+def _dequant_mxfp4_rows(
+    codes, scales, BLOCK_N: tl.constexpr, HALF: tl.constexpr, NB: tl.constexpr
+):
     """Even and odd dims (low and high nibbles) of ``codes`` [BLOCK_N, HALF], each
     of the ``NB`` per-row UE8M0 ``scales`` covering HALF // NB codes."""
     width: tl.constexpr = HALF // NB
-    s = tl.reshape(tl.broadcast_to(tl.reshape(scales, [BLOCK_N, NB, 1]), [BLOCK_N, NB, width]), [BLOCK_N, HALF])
+    s = tl.reshape(
+        tl.broadcast_to(tl.reshape(scales, [BLOCK_N, NB, 1]), [BLOCK_N, NB, width]),
+        [BLOCK_N, HALF],
+    )
     return (
         dequant_fp4_nibble(codes & 15, s, True).to(tl.bfloat16),
         dequant_fp4_nibble(codes >> 4, s, True).to(tl.bfloat16),
@@ -578,10 +594,14 @@ def _sparse_gqa_chunk_prefill_mxfp4_t(
         # 64-bit: slot * sk_n overflows int32 on a pool of a few M tokens.
         token = token.to(tl.int64)
         k_codes = tl.load(
-            k_base + token[:, None] * sk_n + offs_j[None, :], mask=valid[:, None], other=0
+            k_base + token[:, None] * sk_n + offs_j[None, :],
+            mask=valid[:, None],
+            other=0,
         ).to(tl.int32)
         k_scale = tl.load(
-            ks_base + token[:, None] * ss_n + offs_b[None, :], mask=valid[:, None], other=0
+            ks_base + token[:, None] * ss_n + offs_b[None, :],
+            mask=valid[:, None],
+            other=0,
         )
         k_even, k_odd = _dequant_mxfp4_rows(k_codes, k_scale, BLOCK_N, HALF, NB)
         scores = tl.dot(k_even, qt_even)
@@ -593,10 +613,14 @@ def _sparse_gqa_chunk_prefill_mxfp4_t(
         normalizer = normalizer * alpha + tl.sum(probabilities, 0)
         max_value = next_max
         v_codes = tl.load(
-            v_base + token[:, None] * sv_n + offs_j[None, :], mask=valid[:, None], other=0
+            v_base + token[:, None] * sv_n + offs_j[None, :],
+            mask=valid[:, None],
+            other=0,
         ).to(tl.int32)
         v_scale = tl.load(
-            vs_base + token[:, None] * ss_n + offs_b[None, :], mask=valid[:, None], other=0
+            vs_base + token[:, None] * ss_n + offs_b[None, :],
+            mask=valid[:, None],
+            other=0,
         )
         v_even, v_odd = _dequant_mxfp4_rows(v_codes, v_scale, BLOCK_N, HALF, NB)
         p_cast = probabilities.to(tl.bfloat16)
@@ -1420,6 +1444,23 @@ def sparse_gqa_paged_prefill_triton(
     # rows wastes half the MMA (4096-row chunk at 45K context: 50 -> 40 ms,
     # bit-identical).
     block_m = max(8 if _is_xpu else 16, triton.next_power_of_2(group_size))
+    if (
+        fp4
+        and ue8m0
+        and _is_xpu
+        and _XPU_MXFP4_PREFILL_SYCL
+        and q.dtype == torch.bfloat16
+        and group_size == 8
+        and head_dim == 256
+        and slots.dtype == torch.int32
+        and _has_xpu_mxfp4_prefill_op()
+    ):
+        # B70, 4096-row chunk over MXFP4 (real top-k at 32K-188K): 17.0 -> 4.8 ms
+        # per layer at 1 KV head, 33.7 -> 9.6-10.4 ms at 2; lower error vs fp32
+        # than the Triton kernel below (fp16 DPAS operands, dequant in registers).
+        return torch.ops.sgl_kernel.qsa_sparse_prefill_mxfp4(
+            q, k_cache, v_cache, k_scales, v_scales, slots, cu_q, kv_lens, scale, max_q
+        )
     if fp4 and ue8m0 and _is_xpu and _XPU_MXFP4_PREFILL_T and q.dtype == torch.bfloat16:
         # B70, 4096-row chunk over MXFP4 (real top-k at 32K-188K): 57 -> 34 ms
         # per layer at 2 KV heads, 28.7 -> 17.0 ms at 1; same error vs fp32.

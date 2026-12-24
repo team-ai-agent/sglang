@@ -385,6 +385,9 @@ class Envs:
     # Xe2 DPAS Triton kernel (_sparse_gqa_chunk_prefill_mxfp4_t); False falls
     # back to the generic FP4 kernel.
     SGLANG_XPU_QSA_MXFP4_PREFILL_T = EnvBool(True)
+    # XPU: run that chunk prefill as the sgl-kernel-xpu Xe2 DPAS kernel
+    # (qsa_sparse_prefill_mxfp4) when the installed build has it.
+    SGLANG_XPU_QSA_MXFP4_PREFILL_SYCL = EnvBool(True)
     # XPU: GDN prefill chunks of at least this many tokens take the Triton
     # chunk algorithm instead of the SYCL recurrence (0: always the SYCL one).
     SGLANG_XPU_GDN_CHUNK_PREFILL_MIN_TOKENS = EnvInt(512)

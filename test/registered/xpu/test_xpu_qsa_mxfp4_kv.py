@@ -6,6 +6,7 @@ prefill pack and paged chunk prefill) against BF16 attention, and the FP8
 indexer's top-k overlap with the BF16 indexer.
 """
 
+import contextlib
 import unittest
 
 import torch
@@ -50,6 +51,21 @@ def _dequant(codes, scales):
     )
 
     return dequantize_compressed_kv_fp4(codes, scales, torch.float32)
+
+
+@contextlib.contextmanager
+def _mxfp4_prefill_kernel(name):
+    """Route MXFP4 chunk prefill to one kernel: "sycl" (sgl-kernel-xpu),
+    "transposed" or "even_odd" (Triton)."""
+    from sglang.srt.layers.attention.qsa import sparse_attn
+
+    saved = sparse_attn._XPU_MXFP4_PREFILL_SYCL, sparse_attn._XPU_MXFP4_PREFILL_T
+    sparse_attn._XPU_MXFP4_PREFILL_SYCL = name == "sycl"
+    sparse_attn._XPU_MXFP4_PREFILL_T = name == "transposed"
+    try:
+        yield
+    finally:
+        sparse_attn._XPU_MXFP4_PREFILL_SYCL, sparse_attn._XPU_MXFP4_PREFILL_T = saved
 
 
 def _finite(test, *tensors):
@@ -215,12 +231,19 @@ class TestMXFP4QSAReaders(CustomTestCase):
         # step at about 0.1).
         from sglang.srt.layers.attention.qsa import sparse_attn
 
-        if sparse_attn._XPU_MXFP4_PREFILL_T:
+        diff = (out.float() - same_values.float()).norm() / same_values.float().norm()
+        if (
+            sparse_attn._XPU_MXFP4_PREFILL_SYCL
+            and sparse_attn._has_xpu_mxfp4_prefill_op()
+        ):
+            # The SYCL kernel's fp16 operands put it at half the BF16-pool
+            # kernel's 3.2e-3 error vs fp32, so the two differ by about that
+            # error (`test_chunk_prefill_kernels_match_reference`).
+            self.assertLess(diff.item(), 5e-3)
+        elif sparse_attn._XPU_MXFP4_PREFILL_T:
             # The transposed MXFP4 kernel rescales its softmax every 32 tokens,
             # the BF16-pool kernel every 16: they agree to BF16 rounding of the
-            # probabilities, and match an fp32 reference equally well
-            # (`test_transposed_chunk_prefill_matches_reference`).
-            diff = (out.float() - same_values.float()).norm() / same_values.float().norm()
+            # probabilities, and match an fp32 reference equally well.
             self.assertLess(diff.item(), 1e-3)
         else:
             torch.testing.assert_close(out, same_values, rtol=1.6e-2, atol=1e-3)
@@ -241,25 +264,30 @@ class TestMXFP4QSAReaders(CustomTestCase):
 
         self.assertLess(rel(out), 2.0 * rel(block16))
 
-    def test_transposed_chunk_prefill_matches_reference(self):
-        """The transposed XPU MXFP4 chunk prefill is as close to an fp32
-        softmax over the dequantized pool as the even/odd kernel it replaces."""
+    def test_chunk_prefill_kernels_match_reference(self):
+        """Each XPU MXFP4 chunk prefill kernel is as close to an fp32 softmax
+        over the dequantized pool as the even/odd Triton kernel, the SYCL one
+        closer (fp16 rather than BF16 DPAS operands: 1.7e-3 vs 3.2e-3)."""
         from sglang.srt.layers.attention.qsa import sparse_attn
 
-        saved = sparse_attn._XPU_MXFP4_PREFILL_T
-        try:
-            sparse_attn._XPU_MXFP4_PREFILL_T = True
-            new = self._paged(self.k_codes, self.v_codes, self.k_scales, self.v_scales)
-            sparse_attn._XPU_MXFP4_PREFILL_T = False
-            old = self._paged(self.k_codes, self.v_codes, self.k_scales, self.v_scales)
-        finally:
-            sparse_attn._XPU_MXFP4_PREFILL_T = saved
-        _finite(self, new)
+        names = ["transposed", "even_odd"]
+        if sparse_attn._has_xpu_mxfp4_prefill_op():
+            names.insert(0, "sycl")
+        outs = {}
+        for name in names:
+            with _mxfp4_prefill_kernel(name):
+                outs[name] = self._paged(
+                    self.k_codes, self.v_codes, self.k_scales, self.v_scales
+                )
+            _finite(self, outs[name])
         q, k, v = self.q.float(), self.k_deq.float(), self.v_deq.float()
         groups = q.shape[1] // k.shape[1]
         cu = self.cu_q.tolist()
-        rows = [(b, r) for b in range(len(cu) - 1) for r in range(cu[b], cu[b + 1])][::7]
-        err_new = err_old = norm = 0.0
+        rows = [(b, r) for b in range(len(cu) - 1) for r in range(cu[b], cu[b + 1])][
+            ::7
+        ]
+        errors = dict.fromkeys(names, 0.0)
+        norm = 0.0
         for b, r in rows:
             picked = self.indices[r][self.indices[r] >= 0].long()
             slots = self.slot_table[b, picked].long()
@@ -267,10 +295,18 @@ class TestMXFP4QSAReaders(CustomTestCase):
                 heads = slice(h * groups, (h + 1) * groups)
                 scores = q[r, heads] @ k[slots, h].T * DIM**-0.5
                 ref = torch.softmax(scores, -1) @ v[slots, h]
-                err_new += (new[r, heads].float() - ref).square().sum().item()
-                err_old += (old[r, heads].float() - ref).square().sum().item()
+                for name in names:
+                    errors[name] += (
+                        (outs[name][r, heads].float() - ref).square().sum().item()
+                    )
                 norm += ref.square().sum().item()
-        self.assertLess((err_new / norm) ** 0.5, 1.02 * (err_old / norm) ** 0.5)
+        bound = {"sycl": 0.75, "transposed": 1.02}
+        for name in names[:-1]:
+            with self.subTest(kernel=name):
+                self.assertLess(
+                    (errors[name] / norm) ** 0.5,
+                    bound[name] * (errors["even_odd"] / norm) ** 0.5,
+                )
 
     def test_compact_kv_gather(self):
         from sglang.srt.layers.attention.qsa.sparse_attn import (
