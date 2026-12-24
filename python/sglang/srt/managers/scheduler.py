@@ -1549,6 +1549,13 @@ class Scheduler(
         self.pad_input_ids_func = self.tp_worker.get_pad_input_ids_func()
         set_random_seed(self.random_seed)
 
+        if self.device == "xpu":
+            from sglang.srt.hardware_backend.xpu.memory import (
+                reserve_xpu_runtime_memory,
+            )
+
+            reserve_xpu_runtime_memory(get_device().gpu_id)
+
         # Print debug info
         self.startup_available_gpu_memory_gb = get_available_gpu_memory(
             self.device, get_device().gpu_id, empty_cache=False
