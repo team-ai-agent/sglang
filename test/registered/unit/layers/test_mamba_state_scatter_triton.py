@@ -10,8 +10,8 @@ register_cuda_ci(est_time=13, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=15, suite="base-b-test-1-gpu-small-amd-mi35x")
 register_xpu_ci(est_time=20, suite="extra-test-1-gpu-xpu")
 register_ppu_ci(est_time=15, suite="extra-test-1-gpu-ppu")
-# The dst layout-contract tests run on CPU (no kernel launch).
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+# Layout contracts and the PyTorch scatter fallback run on CPU.
+register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 import unittest
 
@@ -342,6 +342,157 @@ def _make_envelope_views(device="cpu"):
         max_slots=slots,
     )
     return conv_views, temporal
+
+
+class TestMambaStateScatterCPU(CustomTestCase):
+    def test_scatter_bounds_and_index_layouts(self):
+        for scatter in (
+            fused_mamba_state_scatter_with_mask,
+            fused_conv_window_scatter_with_mask,
+        ):
+            for dtype in (torch.float32, torch.bfloat16):
+                for index_dtype in (torch.int32, torch.int64):
+                    with self.subTest(
+                        scatter=scatter.__name__, dtype=dtype, index_dtype=index_dtype
+                    ):
+                        src = (
+                            torch.arange(504, dtype=torch.float32)
+                            .reshape(2, 3, 4, 7, 3)
+                            .to(dtype)
+                        )
+                        before = torch.full((2, 6, 7, 3), -7.0, dtype=dtype)
+
+                        def indices(values):
+                            storage = torch.zeros(len(values) * 2, dtype=index_dtype)
+                            storage[::2] = torch.tensor(values, dtype=index_dtype)
+                            return storage[::2]
+
+                        dst_idx = indices([1, -1, 6, 2, 3, 4, 0, 5])
+                        rows = indices([2, 0, 0, -1, 3, 1, 1, 0])
+                        steps = indices([3, 0, 0, 0, 0, -1, 4, 2])
+                        expected = before.clone()
+                        expected[:, 1] = src[:, 2, 3]
+                        expected[:, 5] = src[:, 0, 2]
+                        actual = before.clone()
+                        scatter(actual, src, dst_idx, steps, rows)
+                        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_implicit_source_rows_and_empty_masks(self):
+        for scatter in (
+            fused_mamba_state_scatter_with_mask,
+            fused_conv_window_scatter_with_mask,
+        ):
+            for steps in ([], [-1, -1, -1], [0, 2, 1]):
+                with self.subTest(scatter=scatter.__name__, steps=steps):
+                    src = torch.arange(36, dtype=torch.float32).reshape(1, 2, 3, 2, 3)
+                    dst = torch.full((1, 4, 2, 3), -7.0)
+                    expected = dst.clone()
+                    dst_idx = torch.tensor([3, 1, 2][: len(steps)])
+                    for row, step in enumerate(steps):
+                        if step >= 0 and row < src.shape[1]:
+                            expected[:, dst_idx[row]] = src[:, row, step]
+                    scatter(dst, src, dst_idx, torch.tensor(steps))
+                    torch.testing.assert_close(dst, expected, rtol=0, atol=0)
+
+    def test_commit_and_track_strided_pools(self):
+        for explicit_rows in (False, True):
+            for skip_ssm in (False, True):
+                for rejected_commit in (False, True):
+                    with self.subTest(
+                        explicit_rows=explicit_rows,
+                        skip_ssm=skip_ssm,
+                        rejected_commit=rejected_commit,
+                    ):
+                        conv, temporal = _make_envelope_views()
+                        conv.append(torch.zeros(2, 16, 16, 3, dtype=torch.bfloat16))
+                        layers, batch, steps = 2, 4, 3
+                        src_ssm = torch.randn(
+                            layers, batch * 2, steps, *temporal.shape[2:]
+                        )[:, ::2]
+                        windows = []
+                        for state in conv:
+                            dim, width = state.shape[2:]
+                            shared = torch.randn(
+                                layers,
+                                batch,
+                                dim,
+                                steps + width - 1,
+                                dtype=state.dtype,
+                            )
+                            windows.append(
+                                shared.as_strided(
+                                    (layers, batch, steps, dim, width),
+                                    (
+                                        shared.stride(0),
+                                        shared.stride(1),
+                                        1,
+                                        shared.stride(2),
+                                        1,
+                                    ),
+                                )
+                            )
+                        caches = MambaPool.SpeculativeState(
+                            temporal=temporal,
+                            conv=conv,
+                            intermediate_ssm=src_ssm,
+                            intermediate_conv_window=windows,
+                        )
+                        dst_idx = torch.tensor([1, 3, 5, 7], dtype=torch.int32)
+                        accepted = torch.tensor(
+                            [-1] * batch if rejected_commit else [2, -1, 0, 1]
+                        )
+                        track_idx = torch.tensor([8, 10, 12, 14])
+                        track_steps = torch.tensor([0, 1, -1, 2])
+                        rows = torch.tensor([3, 1, -1, 2]) if explicit_rows else None
+                        expected = [state.clone() for state in [temporal, *conv]]
+                        sources = [src_ssm, *windows]
+                        source_copies = [source.clone() for source in sources]
+                        for destinations, selected in (
+                            (dst_idx, accepted),
+                            (track_idx, track_steps),
+                        ):
+                            for row, step in enumerate(selected.tolist()):
+                                source_row = row if rows is None else rows[row].item()
+                                if step < 0 or source_row < 0:
+                                    continue
+                                for part, (target, source) in enumerate(
+                                    zip(expected, sources)
+                                ):
+                                    if part == 0 and skip_ssm:
+                                        continue
+                                    target[:, destinations[row]] = source[
+                                        :, source_row, step
+                                    ]
+                        scatter_mamba_states_after_mtp_verify(
+                            caches,
+                            dst_idx,
+                            accepted,
+                            track_idx,
+                            track_steps,
+                            src_indices_raw=rows,
+                            skip_ssm=skip_ssm,
+                        )
+                        for actual, reference in zip([temporal, *conv], expected):
+                            torch.testing.assert_close(
+                                actual, reference, rtol=0, atol=0
+                            )
+                        for source, before in zip(sources, source_copies):
+                            torch.testing.assert_close(source, before, rtol=0, atol=0)
+
+    def test_source_rows_length_is_validated(self):
+        for scatter in (
+            fused_mamba_state_scatter_with_mask,
+            fused_conv_window_scatter_with_mask,
+        ):
+            with self.subTest(scatter=scatter.__name__):
+                with self.assertRaisesRegex(ValueError, "source indices length"):
+                    scatter(
+                        torch.zeros(1, 2, 3, 4),
+                        torch.zeros(1, 2, 1, 3, 4),
+                        torch.tensor([1]),
+                        torch.tensor([0]),
+                        torch.tensor([0, 1]),
+                    )
 
 
 class TestMambaStateScatterEnvelopeDst(unittest.TestCase):

@@ -1,5 +1,5 @@
 """
-Fused Triton kernel for Mamba state scatter operations.
+Mamba state scatter operations with Triton and PyTorch CPU implementations.
 
 This kernel replaces the expensive advanced indexing operations in
 `update_mamba_state_after_mtp_verify` with a single fused gather-scatter kernel,
@@ -344,6 +344,38 @@ def _prepare_src_rows(src: torch.Tensor | None, steps: torch.Tensor) -> torch.Te
     return src.to(torch.int32).contiguous()
 
 
+def scatter_mamba_states_torch(
+    dst: torch.Tensor,
+    src: torch.Tensor,
+    dst_indices_raw: torch.Tensor,
+    step_indices_raw: torch.Tensor,
+    src_indices_raw: torch.Tensor | None = None,
+) -> None:
+    """Stride-aware gather/scatter with the same bounds mask as the kernels."""
+    dst_indices = dst_indices_raw.to(device=dst.device, dtype=torch.long)
+    steps = step_indices_raw.to(device=dst.device, dtype=torch.long)
+    src_indices = (
+        torch.arange(steps.shape[0], device=dst.device, dtype=torch.long)
+        if src_indices_raw is None
+        else src_indices_raw.to(device=dst.device, dtype=torch.long)
+    )
+    if src_indices.ndim != 1 or src_indices.shape != steps.shape:
+        raise ValueError(
+            f"source indices length mismatch: {src_indices.shape=} vs {steps.shape=}"
+        )
+    valid = (
+        (steps >= 0)
+        & (steps < src.shape[2])
+        & (dst_indices >= 0)
+        & (dst_indices < dst.shape[1])
+        & (src_indices >= 0)
+        & (src_indices < src.shape[1])
+    )
+    dst[:, dst_indices[valid]] = src[:, src_indices[valid], steps[valid]].to(
+        dst.dtype, copy=False
+    )
+
+
 def fused_mamba_state_scatter_with_mask(
     dst: torch.Tensor,  # [num_layers, cache_size, *state_shape]
     src: torch.Tensor,  # [num_layers, spec_size, draft_tokens, *state_shape]
@@ -352,7 +384,9 @@ def fused_mamba_state_scatter_with_mask(
     src_indices_raw: torch.Tensor | None = None,  # [total_requests] - scratch rows
 ):
     """
-    Fully fused gather-scatter with built-in masking for mamba state updates.
+    Gather-scatter with built-in masking for mamba state updates.
+
+    CPU tensors use PyTorch indexing; CUDA/XPU tensors use the fused kernel.
 
     This function fuses the following operations into a single kernel:
     1. valid_mask = step_indices_raw >= 0
@@ -375,9 +409,9 @@ def fused_mamba_state_scatter_with_mask(
         raise ValueError(
             f"dst and src must be on the same device. {dst.device=} {src.device=}"
         )
-    if not (dst.is_cuda or dst.is_xpu) or dst.device != src.device:
+    if dst.device.type not in ("cpu", "cuda", "xpu"):
         raise ValueError(
-            "fused_mamba_state_scatter_with_mask only supports CUDA/XPU tensors."
+            "fused_mamba_state_scatter_with_mask only supports CPU/CUDA/XPU tensors."
         )
     if dst.ndim < 2 or src.ndim < 3:
         raise ValueError(f"Unexpected tensor ranks: {dst.ndim=} {src.ndim=}")
@@ -397,6 +431,12 @@ def fused_mamba_state_scatter_with_mask(
         raise ValueError(
             f"indices length mismatch: {dst_indices_raw.shape[0]=} vs {step_indices_raw.shape[0]=}"
         )
+
+    if dst.device.type == "cpu":
+        scatter_mamba_states_torch(
+            dst, src, dst_indices_raw, step_indices_raw, src_indices_raw
+        )
+        return
 
     num_layers = dst.shape[0]
     src_req_size = src.shape[1]
@@ -541,16 +581,17 @@ def fused_conv_window_scatter_with_mask(
 
     ``raw_indices`` lets the kernel read 1-D contiguous int32 / int64 indices
     without the int32 copies and the scratch-row ``arange``; it is verified on
-    ROCm only, so callers set it there.
+    ROCm only, so callers set it there. CPU tensors use stride-aware PyTorch
+    indexing, including for overlapping source windows.
     """
     total_requests = step_indices_raw.shape[0]
     if total_requests == 0 or dst.numel() == 0:
         return
 
-    if not (dst.is_cuda or dst.is_xpu) or dst.device != src.device:
+    if dst.device.type not in ("cpu", "cuda", "xpu") or dst.device != src.device:
         raise ValueError(
             "fused_conv_window_scatter_with_mask requires dst and src to be "
-            f"CUDA/XPU tensors on the same device ({dst.device=}, {src.device=})."
+            f"CPU/CUDA/XPU tensors on the same device ({dst.device=}, {src.device=})."
         )
     if dst.ndim != 4 or src.ndim != 5:
         raise ValueError(f"Unexpected ranks: {dst.ndim=} (want 4) {src.ndim=} (want 5)")
@@ -566,6 +607,12 @@ def fused_conv_window_scatter_with_mask(
         raise ValueError(
             f"indices length mismatch: {dst_indices_raw.shape[0]=} vs {step_indices_raw.shape[0]=}"
         )
+
+    if dst.device.type == "cpu":
+        scatter_mamba_states_torch(
+            dst, src, dst_indices_raw, step_indices_raw, src_indices_raw
+        )
+        return
 
     num_layers = dst.shape[0]
     dim = dst.shape[2]
@@ -914,7 +961,11 @@ def scatter_conv_windows_after_mtp_verify(
         return
     if mamba_track_indices is not None:
         assert mamba_steps_to_track is not None
-    if src_indices_raw is None and _conv_multi_eligible(pairs):
+    if (
+        pairs[0][0].device.type != "cpu"
+        and src_indices_raw is None
+        and _conv_multi_eligible(pairs)
+    ):
         fused_conv_window_scatter_multi(
             pairs,
             state_indices_tensor,
