@@ -141,6 +141,15 @@ export LD_PRELOAD=${LD_PRELOAD}:/opt/.venv/lib/libiomp5.so:${LD_LIBRARY_PATH}/li
 
 Notes:
 
+- The CPU `diffusion` extra includes `accelerate>=1.1.0` for Transformers
+    component placement and `bitsandbytes>=0.48.0` for its CPU NF4 backend.
+    These are needed by Ideogram 4 NF4 and the fal variants' shared NF4 text
+    encoder. Older prebuilt images may lack these dependencies; rebuild the
+    Xeon image from a revision containing them rather than assuming an
+    existing image tag has changed. The image build runs offline CPU
+    device-map loading and NF4 linear checks; these do not replace gated
+    model inference and image-quality validation.
+
 - Installing with `pyproject_cpu.toml` as shown above (also used by the Xeon
     and Arm64 Dockerfiles) registers the `sglang-cpu` distribution and enables
     the CPU engine automatically. Running directly from a checkout (for

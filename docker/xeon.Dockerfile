@@ -45,7 +45,10 @@ RUN source /opt/.venv/bin/activate && \
     cd sglang/kernels/aot && \
     cp pyproject_cpu.toml pyproject.toml && \
     uv pip install . && \
-    uv pip install "sgl-eval==0.1.0"
+    uv pip install "sgl-eval==0.1.0" && \
+    cd /sgl-workspace/sglang && \
+    OMP_NUM_THREADS=4 SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu \
+    python3 scripts/ci/xeon/test_diffusion_dependencies.py
 
 ENV LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc.so.4:/usr/lib/x86_64-linux-gnu/libtbbmalloc.so:/opt/.venv/lib/libiomp5.so
 ENV PATH="/opt/.venv/bin:$PATH"
