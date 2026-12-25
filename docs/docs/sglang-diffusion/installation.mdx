@@ -8,6 +8,11 @@ Docker is the recommended setup for Linux GPU deployments. The official NVIDIA i
 
 For Python installation, use `sglang[diffusion]`: `[diffusion]` adds optional dependencies to the same package, not a separate engine.
 
+MiniMax-H3 and MOVA audio VAEs use eager Snake activations when the PyTorch build
+does not expose `torch.jit.script`. Builds that provide the API retain the
+scripted path. No TorchScript compatibility shim or model configuration change
+is needed.
+
 ## Install on NVIDIA GPUs
 
 <Tabs>
