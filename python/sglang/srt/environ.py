@@ -964,6 +964,8 @@ class Envs:
     # Distributed and model-parallel runtime
     # ===================================================================
     SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS = EnvBool(False)
+    # Keep FP32 accumulation by default; native BF16 is a precision/performance trade-off.
+    SGLANG_XPU_ALLREDUCE_USE_FP32 = EnvBool(True)
     # Trust the driver's P2P report instead of probing each peer in a subprocess.
     SGLANG_SKIP_P2P_CHECK = EnvBool(False)
     # Launch on node_rank >= 1 blocks until its schedulers exit; False returns
