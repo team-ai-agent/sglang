@@ -42,7 +42,7 @@ from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
 )
 from sglang.srt.models.qwen3_next import Qwen3GatedDeltaNet
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import BumpAllocator
+from sglang.srt.utils import BumpAllocator, is_cpu
 
 _GATED_NORM_LOW_RANK = 16
 
@@ -263,6 +263,11 @@ class GigaChat35AttentionMLA(deepseek_v2.DeepseekV2AttentionMLA):
             prefix=prefix,
             alt_stream=alt_stream,
         )
+
+        if is_cpu():
+            # dispatch_attn_forward_method routes MLA_FUSED_ROPE_CPU to unfused MLA
+            # (torch.bmm), which requires unpacked w_kc/w_vc absorb weights.
+            self.quant_method = None
 
         use_scaling = bool(getattr(config, "use_mla_scaling_factor", False))
         q_hidden = hidden_size if q_lora_rank is None else q_lora_rank
