@@ -32,6 +32,13 @@ _use_aiter = use_aiter()
 _is_npu = is_npu()
 _is_xpu = is_xpu()
 _is_hip = is_hip()
+if _is_xpu:
+    from sglang.srt.hardware_backend.xpu.kernels.hyperconnection import (
+        hc_combine_xpu,
+        hc_combine_xpu_supported,
+        hc_mix_xpu,
+        hc_mix_xpu_supported,
+    )
 # Past this the fused kernel's one-program-per-branch gate loses to the JIT
 # combine plus a separate norm (41 vs 29 us at 2048 rows on MI355X).
 _HIP_COMBINE_NORM_MAX_ROWS = 512
@@ -637,6 +644,24 @@ class GatedResidual(nn.Module):
                 self.hc_count,
                 self.hidden_size,
             ).to(self.params_dtype)
+        elif (
+            _is_xpu
+            and not is_batch_invariant_mode_enabled()
+            and hc_mix_xpu_supported(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+                self.hc_count,
+                self.hidden_size,
+            )
+        ):
+            mixed_input = hc_mix_xpu(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+                self.hc_count,
+                self.hidden_size,
+            )
         else:
             mixed_input = self._mix_compute(
                 hyper_input_normed,
@@ -715,6 +740,31 @@ class GatedResidual(nn.Module):
                 next_norm.variance_epsilon,
             )
         hyper_input_normed = residuals[1]
+        if (
+            _is_xpu
+            and partials is None
+            and next_norm is not None
+            and next_norm.group_size == self.hidden_size
+            and hc_combine_xpu_supported(
+                block_output,
+                hyper_input,
+                hyper_input_normed,
+                self.block_inject_weight.weight,
+                self.hc_count,
+                self.hidden_size,
+                next_norm.weight,
+            )
+        ):
+            return hc_combine_xpu(
+                block_output,
+                hyper_input,
+                hyper_input_normed,
+                self.block_inject_weight.weight,
+                self.hc_count,
+                self.hidden_size,
+                next_norm.weight,
+                next_norm.variance_epsilon,
+            )
         if (
             _is_hip
             and partials is None
@@ -806,6 +856,23 @@ class GatedResidual(nn.Module):
                 self.hc_count,
                 self.hidden_size,
             )
+
+        if _is_xpu and hc_combine_xpu_supported(
+            block_output,
+            hyper_input,
+            hyper_input_normed,
+            self.block_inject_weight.weight,
+            self.hc_count,
+            self.hidden_size,
+        ):
+            return hc_combine_xpu(
+                block_output,
+                hyper_input,
+                hyper_input_normed,
+                self.block_inject_weight.weight,
+                self.hc_count,
+                self.hidden_size,
+            )[0]
 
         updated_residuals = self._combine_compute(
             block_output,
