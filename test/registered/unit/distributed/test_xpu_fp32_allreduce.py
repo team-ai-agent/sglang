@@ -31,6 +31,69 @@ def _ring_sum_in_tensor_dtype(peer_values):
 
 
 class TestXpuFp32AllReduce(CustomTestCase):
+    def test_large_bf16_reduces_before_rounding_and_gathering(self):
+        group = MagicMock()
+        x = torch.full((1024, 1024), 200.0, dtype=torch.bfloat16)
+
+        def reduce_scatter(output, input_, group=None):
+            self.assertEqual(input_.dtype, torch.float32)
+            self.assertEqual(output.dtype, torch.float32)
+            self.assertEqual(input_.numel(), output.numel() * 4)
+            acc = input_[: output.numel()].clone()
+            _ring_sum_in_tensor_dtype([0.5, 0.5, -200.0])(acc)
+            output.copy_(acc)
+
+        def gather(output, input_, group=None):
+            self.assertEqual(input_.dtype, torch.bfloat16)
+            output.copy_(input_.repeat(4))
+
+        module = "sglang.srt.distributed.device_communicators.xpu_communicator"
+        with (
+            patch("torch.distributed.get_world_size", return_value=4),
+            patch(f"{module}.reduce_scatter_single", side_effect=reduce_scatter) as rs,
+            patch(f"{module}.all_gather_single", side_effect=gather) as ag,
+            patch("torch.distributed.all_reduce") as ar,
+            patch(f"{module}.record_arc_allreduce") as record,
+        ):
+            xpu_all_reduce_in_place(x, group)
+            self.assertTrue(torch.equal(x, torch.ones_like(x)))
+            self.assertEqual(x.shape, (1024, 1024))
+            rs.assert_called_once()
+            ag.assert_called_once()
+            ar.assert_not_called()
+            record.assert_not_called()
+
+    def test_large_unshardable_bf16_keeps_fp32_allreduce(self):
+        for count, world in (
+            (1024 * 1024 - 4, 4),
+            (1024 * 1024 + 1, 4),
+            (1024 * 1024, 1),
+        ):
+            with self.subTest(count=count, world=world):
+                x = torch.zeros(count, dtype=torch.bfloat16)
+                module = "sglang.srt.distributed.device_communicators.xpu_communicator"
+                with (
+                    patch("torch.distributed.get_world_size", return_value=world),
+                    patch("torch.distributed.all_reduce") as ar,
+                    patch(f"{module}.reduce_scatter_single") as rs,
+                    patch(f"{module}.all_gather_single") as ag,
+                ):
+                    xpu_all_reduce_in_place(x, MagicMock())
+                    self.assertEqual(ar.call_args.args[0].dtype, torch.float32)
+                    rs.assert_not_called()
+                    ag.assert_not_called()
+
+    def test_large_noncontiguous_bf16_keeps_fp32_allreduce(self):
+        x = torch.zeros((1024, 1024), dtype=torch.bfloat16).t()
+        module = "sglang.srt.distributed.device_communicators.xpu_communicator"
+        with (
+            patch("torch.distributed.all_reduce") as ar,
+            patch(f"{module}.reduce_scatter_single") as rs,
+        ):
+            xpu_all_reduce_in_place(x, MagicMock())
+            self.assertEqual(ar.call_args.args[0].dtype, torch.float32)
+            rs.assert_not_called()
+
     def test_bf16_upcast_avoids_cancellation(self):
         group = MagicMock()
         # Rank 0 holds +200; peers hold +0.5, +0.5, -200. True sum is 1.0,
