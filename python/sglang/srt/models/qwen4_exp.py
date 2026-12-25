@@ -2537,6 +2537,11 @@ class Qwen4ExpAttentionDecoderLayer(
                 # The strided 3D gate view feeds the kernel directly, so the
                 # gate reshape copy disappears along with the sigmoid + mul.
                 attn_output = fused_sigmoid_mul(attn_output, gate, inplace=True)
+            elif attn_output.is_xpu:
+                # One Triton kernel, bit-identical to the two torch ops below.
+                attn_output = fused_sigmoid_mul(
+                    attn_output, gate, inplace=True, round_sigmoid=True
+                )
             else:
                 gate = gate.reshape(gate.shape[0], -1) if gate.ndim == 3 else gate
                 attn_output = attn_output * torch.sigmoid(gate)

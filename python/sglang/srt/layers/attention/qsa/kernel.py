@@ -119,6 +119,13 @@ def _has_xpu_fast_topk() -> bool:
     return hasattr(torch.ops.sgl_kernel, "fast_topk")
 
 
+def xpu_fast_topk_supported(topk: int) -> bool:
+    """Whether the sgl-kernel-xpu radix top-k serves ``topk``: like CUDA
+    fast_topk it reads no score past a row's length, and none for a row that
+    fits ``topk``."""
+    return topk in _XPU_FAST_TOPK_K and _has_xpu_fast_topk()
+
+
 def _masked_ragged_topk(
     logits: torch.Tensor, starts: torch.Tensor, lengths: torch.Tensor, topk: int
 ) -> torch.Tensor:

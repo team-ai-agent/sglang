@@ -87,6 +87,12 @@ logger = logging.getLogger(__name__)
 _is_npu = is_npu()
 _is_xpu = is_xpu()
 
+if _is_xpu:
+    from sglang.srt.hardware_backend.xpu.kernels.qsa import (
+        qsa_sparse_decode_mxfp4,
+        qsa_sparse_decode_mxfp4_supported,
+    )
+
 
 def _runs_triton_qsa(t: torch.Tensor) -> bool:
     """QSA sparse attention runs its Triton kernels on CUDA/ROCm and Intel XPU;
@@ -2843,6 +2849,33 @@ class QwenSparseAttnBackend(AttentionBackend):
                 q.contiguous(),
                 k_buffer,
                 v_buffer,
+                self.req_to_token_pool.req_to_token,
+                row_req_pool_indices,
+                topk_indices,
+                metadata.sequence_lengths,
+                layer.scaling,
+            )
+            return output.reshape(q.shape[0], -1)
+
+        if (
+            _is_xpu
+            and kv_scales is not None
+            and qsa_sparse_decode_mxfp4_supported(
+                q,
+                k_buffer,
+                kv_scales[0],
+                topk_indices,
+                self.req_to_token_pool.req_to_token,
+            )
+        ):
+            # MXFP4 pool on XPU: the sgl-kernel-xpu DPAS split-K kernel (TP1
+            # verify at 64K, 8 rows: 48 vs 204 us for the Triton kernel below).
+            output = qsa_sparse_decode_mxfp4(
+                q.contiguous(),
+                k_buffer,
+                v_buffer,
+                kv_scales[0],
+                kv_scales[1],
                 self.req_to_token_pool.req_to_token,
                 row_req_pool_indices,
                 topk_indices,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 from typing import Optional, Tuple
 
 import torch
@@ -12,6 +13,7 @@ from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
     expand_qsa_block_indices,
     qsa_fast_topk,
+    xpu_fast_topk_supported,
 )
 from sglang.srt.layers.attention.qsa.metadata import (
     build_group_ring_slots,
@@ -57,6 +59,19 @@ def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
     max_padded_rows = max(block_q, _QSA_PREFILL_LOGITS_BUDGET_BYTES // bytes_per_row)
     max_padded_rows = max(block_q, max_padded_rows // block_q * block_q)
     return min(rows, max_padded_rows)
+
+
+@functools.lru_cache(maxsize=None)
+def _has_xpu_qsa_prep() -> bool:
+    """sgl-kernel-xpu ships the fused QSA query/key prep ops."""
+    try:
+        import sgl_kernel  # noqa: F401
+    except ImportError:
+        return False
+    ops = torch.ops.sgl_kernel
+    return hasattr(ops, "qsa_index_q_norm_rope_store") and hasattr(
+        ops, "qsa_index_k_compress_store"
+    )
 
 
 class QSAIndexer(MultiPlatformOp):
@@ -142,6 +157,8 @@ class QSAIndexer(MultiPlatformOp):
 
     def _use_fused_prep(self, tensor: torch.Tensor) -> bool:
         """Whether the fused indexer-prep kernels support this configuration."""
+        if _is_xpu:
+            return self._use_xpu_fused_prep(tensor)
         return (
             not _is_npu
             and tensor.is_cuda
@@ -154,6 +171,34 @@ class QSAIndexer(MultiPlatformOp):
             and self.rotary_emb.cos_sin_cache.is_cuda
             and self.rotary_emb.cos_sin_cache.dtype == torch.float32
         )
+
+    def _use_xpu_fused_prep(self, tensor: torch.Tensor) -> bool:
+        """The sgl-kernel-xpu QSA prep ops: the fused CUDA prep contract for BF16
+        inputs (Q, the pending keys and the compressed cache are BF16 or FP8).
+        The XPU attention RoPE may have cast its cache to BF16; the ops read it
+        in fp32 (``_prep_cos_sin_cache``) and round cos/sin to BF16 as the eager
+        RoPE does."""
+        rotary_emb = self.rotary_emb
+        cos_sin_cache = getattr(rotary_emb, "cos_sin_cache", None)
+        return (
+            tensor.is_xpu
+            and tensor.dtype == torch.bfloat16
+            and _has_xpu_qsa_prep()
+            and self.index_head_dim in (64, 128, 256)
+            and rotary_emb.rotary_dim % 2 == 0
+            and not getattr(rotary_emb, "mrope_interleaved_glm", False)
+            and len(getattr(rotary_emb, "mrope_section", None) or ()) in (0, 3)
+            and cos_sin_cache is not None
+            and cos_sin_cache.device == tensor.device
+            and cos_sin_cache.dtype in (torch.float32, torch.bfloat16)
+        )
+
+    def _prep_cos_sin_cache(self) -> torch.Tensor:
+        """The fp32 RoPE cache of the fused prep ops (a cast copy reused across
+        steps when the XPU attention RoPE holds it in BF16)."""
+        if _is_xpu:
+            return self.rotary_emb.cos_sin_cache_as(torch.float32)
+        return self.rotary_emb.cos_sin_cache
 
     def _rope_axis_map(self, device) -> torch.Tensor:
         """axis_map[i] is the MRoPE position axis whose cos/sin rotary pair i reads."""
@@ -209,15 +254,24 @@ class QSAIndexer(MultiPlatformOp):
                 and qk.shape[0] > 0
                 and self._use_fused_prep(qk)
             ):
-                from sglang.kernels.ops.attention.qsa_indexer import (
-                    qsa_index_q_norm_rope_store,
-                )
+                if qk.is_xpu:
+                    # sgl-kernel-xpu op: unpadded heads (the XPU scorers take
+                    # 4) in the scoring dtype.
+                    from sgl_kernel import qsa_index_q_norm_rope_store
 
+                    q_heads_padded = None
+                    q_dtype = self._query_dtype(pool)
+                else:
+                    from sglang.kernels.ops.attention.qsa_indexer import (
+                        qsa_index_q_norm_rope_store,
+                    )
+
+                    q_dtype = pool.qsa_compressed_dtype
                 key_state_buffer = pool.get_qsa_key_state_buffer(self.layer_id)
                 q = qsa_index_q_norm_rope_store(
                     qk,
                     positions.long(),
-                    self.rotary_emb.cos_sin_cache,
+                    self._prep_cos_sin_cache(),
                     self._rope_axis_map(qk.device),
                     self.q_layernorm.weight.data,
                     cache_loc[: qk.shape[0]].long(),
@@ -228,7 +282,7 @@ class QSAIndexer(MultiPlatformOp):
                     self.q_layernorm.variance_epsilon,
                     self.rotary_emb.is_neox_style,
                     q_heads_padded=q_heads_padded,
-                    out_dtype=pool.qsa_compressed_dtype,
+                    out_dtype=q_dtype,
                 )
                 return q, token_k, True
             q_raw = qk[:, :q_width]
@@ -306,7 +360,12 @@ class QSAIndexer(MultiPlatformOp):
     ) -> None:
         """Fused mean -> gemma norm -> MRoPE -> compressed-cache store;
         a None source_keys/source_rope reads the members from the pending ring."""
-        from sglang.kernels.ops.attention.qsa_indexer import qsa_index_k_compress_store
+        if _is_xpu:
+            from sgl_kernel import qsa_index_k_compress_store
+        else:
+            from sglang.kernels.ops.attention.qsa_indexer import (
+                qsa_index_k_compress_store,
+            )
 
         if source_keys is None:
             source_keys = pool.get_qsa_key_state_buffer(self.layer_id)
@@ -334,7 +393,7 @@ class QSAIndexer(MultiPlatformOp):
             .to(pool.index_state_dtype),
             group_locs.to(torch.int32),
             source_rope,
-            self.rotary_emb.cos_sin_cache,
+            self._prep_cos_sin_cache(),
             self._rope_axis_map(source_keys.device),
             self.k_layernorm.weight.data,
             write_locs.to(torch.int32),
@@ -702,17 +761,30 @@ class QSAIndexer(MultiPlatformOp):
             and self.block_topk == 512
             and not is_batch_invariant_mode_enabled()
         )
+        # The XPU radix top-k has the same contract with zero row starts.
+        use_xpu_fast_topk = (
+            _is_xpu
+            and q.is_xpu
+            and xpu_fast_topk_supported(self.block_topk)
+            and not is_batch_invariant_mode_enabled()
+        )
         logits = qsa_mqa_decode(
             q,
             compressed_cache,
             compressed_page_table,
             compressed_lengths,
             max_model_len,
-            min_scored_len=self.block_topk if use_fast_topk else 0,
+            min_scored_len=(
+                self.block_topk if use_fast_topk or use_xpu_fast_topk else 0
+            ),
             rows_per_request=rows_per_request,
             num_query_heads=self.index_n_heads,
         )
-        if use_fast_topk:
+        if use_xpu_fast_topk:
+            block_indices = torch.ops.sgl_kernel.fast_topk(
+                logits, compressed_lengths.to(torch.int32), self.block_topk, None
+            )
+        elif use_fast_topk:
             # Decode rows start at zero, so compressed lengths double as row lengths;
             # skip the generic zero-fill + subtract.
             from sglang.kernels.ops.attention.fast_topk import fast_topk

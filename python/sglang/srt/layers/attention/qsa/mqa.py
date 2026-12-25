@@ -12,9 +12,17 @@ from sglang.srt.utils.device import (
     is_hip,
     is_npu,
     is_sail,
+    is_xpu,
 )
 
 _is_npu = is_npu()
+_is_xpu = is_xpu()
+
+if _is_xpu:
+    from sglang.srt.hardware_backend.xpu.kernels.qsa import (
+        qsa_mqa_decode_grouped,
+        qsa_mqa_decode_grouped_supported,
+    )
 
 
 @functools.lru_cache(maxsize=None)
@@ -964,6 +972,20 @@ def qsa_mqa_decode(
             num_query_heads=num_query_heads,
         )
     if _use_xpu_qsa_mqa(q):
+        if min_scored_len > 0 and qsa_mqa_decode_grouped_supported(
+            q, k_cache, rows_per_request
+        ):
+            # Verify rows of a request score the same keys: read each key tile
+            # once per request (bit-identical scores; past-length logits unset).
+            return qsa_mqa_decode_grouped(
+                q,
+                k_cache,
+                page_table,
+                context_lens,
+                max_model_len,
+                rows_per_request,
+                score_scale,
+            )
         # Scores every position below context_lens (no min_scored_len skip);
         # the top-k reads only each row's valid prefix, as with the fallback.
         return torch.ops.sgl_kernel.qsa_mqa_decode(
