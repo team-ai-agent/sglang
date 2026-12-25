@@ -14,6 +14,10 @@ This tutorial covers the embedding APIs for embedding models. For a list of the 
 
 Launch the server in your terminal and wait for it to initialize. Native encoder embedding architectures and `google/embeddinggemma-300m` are detected automatically. Decoder-style embedding models still require `--is-embedding`.
 
+Send embedding requests to `/v1/embeddings` or the native `/encode` endpoint.
+Embedding servers do not support text generation through `/generate`,
+`/v1/completions`, or `/v1/chat/completions`; these requests return an invalid-request
+error rather than running the model's decode path.
 
 
 ```python Example
