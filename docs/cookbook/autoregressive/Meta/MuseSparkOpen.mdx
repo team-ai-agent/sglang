@@ -16,7 +16,7 @@ capabilities: [vlm, mllm, vqa, video-understanding, moe, reasoning, tool-calling
 ```bash Command
 docker pull lmsysorg/sglang:latest                # NVIDIA B300 / GB300 / B200 / H200
 docker pull lmsysorg/sglang-rocm:muse-spark-open    # AMD MI355X
-docker pull lmsysorg/sglang:dev-muse-spark-xeon     # Intel Xeon CPU
+docker pull lmsysorg/sglang:v1.0.0-xeon            # Intel Xeon CPU
 ```
 
 The deployment panel can render a complete `docker run` command for the selected hardware and options. See [Install SGLang with Docker](/docs/get-started/install#method-3-using-docker) for host setup. The CUDA tag does not run on MI355X; use the ROCm image there; Use Xeon image for Xeon CPU and for more SGLang CPU installation approaches, see the [CPU version installation guide](/docs/hardware-platforms/cpu_server#installation).
