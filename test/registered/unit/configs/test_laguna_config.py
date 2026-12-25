@@ -7,12 +7,14 @@ tests build the actual rotary embedding via ``get_rope`` and assert its served
 composition rule rather than a hand-copy of it.
 """
 
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
 import torch
 
-from sglang.srt.configs.laguna import _to_sglang_rope_scaling
+from sglang.srt.configs.laguna import LagunaConfig, _to_sglang_rope_scaling
+from sglang.srt.configs.update_config import adjust_config_with_unaligned_cpu_tp
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.runtime_context import publish
 from sglang.srt.server_args import ServerArgs
@@ -72,6 +74,94 @@ class TestLagunaRopeScaling(CustomTestCase):
         # on the default, and copying attention_factor straight in would square it.
         factor, af = _NON_DEFAULT
         self.assertAlmostEqual(self._composed_mscale(factor, af), af, places=6)
+
+
+class TestLagunaUnalignedCpuTp(CustomTestCase):
+    @staticmethod
+    def _make_model_config(quantization=None):
+        hf_config = LagunaConfig(
+            num_hidden_layers=4,
+            num_attention_heads=48,
+            num_key_value_heads=8,
+            head_dim=128,
+            layer_types=[
+                "full_attention",
+                "sliding_attention",
+                "sliding_attention",
+                "sliding_attention",
+            ],
+            num_attention_heads_per_layer=[48, 72, 72, 72],
+            moe_intermediate_size=1024,
+            shared_expert_intermediate_size=1024,
+        )
+        return SimpleNamespace(
+            hf_config=hf_config,
+            hf_text_config=hf_config,
+            num_attention_heads=hf_config.num_attention_heads,
+            num_key_value_heads=hf_config.num_key_value_heads,
+            quantization=quantization,
+            get_total_num_kv_heads=lambda: hf_config.num_key_value_heads,
+        )
+
+    def test_tp6_pads_per_layer_attention_heads(self):
+        for quantization, weight_block_size in [(None, None), ("fp8", [128, 128])]:
+            with self.subTest(quantization=quantization):
+                model_config = self._make_model_config(quantization=quantization)
+                with mock.patch(
+                    "sglang.srt.configs.update_config.may_get_weight_block_size",
+                    return_value=weight_block_size,
+                ):
+                    adjust_config_with_unaligned_cpu_tp(
+                        model_config, load_config=None, tp_size=6
+                    )
+
+                hf_config = model_config.hf_config
+                self.assertEqual(
+                    hf_config.original_num_attention_heads_per_layer,
+                    [48, 72, 72, 72],
+                )
+                self.assertEqual(hf_config.num_key_value_heads, 12)
+                self.assertEqual(hf_config.swa_num_key_value_heads, 12)
+                self.assertEqual(hf_config.num_attention_heads, 72)
+                self.assertEqual(
+                    hf_config.num_attention_heads_per_layer,
+                    [72, 108, 108, 108],
+                )
+                self.assertEqual(model_config.num_key_value_heads, 12)
+                self.assertEqual(model_config.num_attention_heads, 72)
+
+    def test_tp3_pads_per_layer_attention_heads(self):
+        model_config = self._make_model_config()
+        with mock.patch(
+            "sglang.srt.configs.update_config.may_get_weight_block_size",
+            return_value=None,
+        ):
+            adjust_config_with_unaligned_cpu_tp(
+                model_config, load_config=None, tp_size=3
+            )
+
+        hf_config = model_config.hf_config
+        self.assertEqual(hf_config.num_key_value_heads, 9)
+        self.assertEqual(hf_config.num_attention_heads, 54)
+        self.assertEqual(hf_config.num_attention_heads_per_layer, [54, 81, 81, 81])
+
+    def test_tp4_aligned_leaves_per_layer_heads_unchanged(self):
+        model_config = self._make_model_config()
+        with mock.patch(
+            "sglang.srt.configs.update_config.may_get_weight_block_size",
+            return_value=None,
+        ):
+            adjust_config_with_unaligned_cpu_tp(
+                model_config, load_config=None, tp_size=4
+            )
+
+        hf_config = model_config.hf_config
+        self.assertEqual(hf_config.num_key_value_heads, 8)
+        self.assertEqual(hf_config.num_attention_heads, 48)
+        self.assertEqual(hf_config.num_attention_heads_per_layer, [48, 72, 72, 72])
+        self.assertEqual(
+            hf_config.original_num_attention_heads_per_layer, [48, 72, 72, 72]
+        )
 
 
 if __name__ == "__main__":
