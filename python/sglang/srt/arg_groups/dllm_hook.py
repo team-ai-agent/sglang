@@ -29,14 +29,15 @@ def handle_dllm_inference(server_args: Any):
     run_post_process_pass(server_args, _dllm_attention_backend)
     get_algorithm_cls(cfg.dllm_algorithm).configure_server_args(server_args)
 
-    # DLLM CUDA graphs are disabled on AMD/HIP.
-    if get_platform().is_hip:
+    # CPU inference and AMD/HIP do not use DLLM CUDA graphs.
+    if cfg.device == "cpu" or get_platform().is_hip:
         if (
             cfg.cuda_graph_config.decode.backend != Backend.DISABLED
             or cfg.cuda_graph_config.prefill.backend != Backend.DISABLED
         ):
             logger.warning(
-                "Cuda graph is disabled for diffusion LLM inference on AMD GPUs"
+                "Cuda graph is disabled for diffusion LLM inference on %s",
+                "CPUs" if cfg.device == "cpu" else "AMD GPUs",
             )
             declare_resolution(
                 server_args,

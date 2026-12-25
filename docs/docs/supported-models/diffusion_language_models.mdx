@@ -7,6 +7,11 @@ Diffusion language models have shown promise for non-autoregressive text generat
 
 SGLang supports different DLLM algorithms such as `LowConfidence` and `JointThreshold`.
 
+When you select `--device cpu`, dLLM preserves your CPU attention backend
+(`intel_amx` by default on x86, `torch_native` on Arm) and disables both CUDA
+graph phases. Enabling dLLM on CPU does not require FlashInfer. On NVIDIA CUDA
+GPUs, dLLM with decode CUDA graphs continues to select FlashInfer.
+
 ```bash Command
 sglang serve \
   --model-path inclusionAI/LLaDA2.0-mini \ # example HF/local path
