@@ -2,14 +2,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/distributed/device_communicators/xpu_communicator.py
 
+import logging
+
 import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.xpu.graph_runner.arc_allreduce_guard import (
     record_arc_allreduce,
 )
 from sglang.srt.utils import is_xpu
+
+logger = logging.getLogger(__name__)
 
 
 def xpu_all_reduce_in_place(tensor: torch.Tensor, group: ProcessGroup) -> None:
@@ -20,9 +25,10 @@ def xpu_all_reduce_in_place(tensor: torch.Tensor, group: ProcessGroup) -> None:
     ranks. Upcasting bf16 to fp32 before the collective matches CUDA's
     custom_all_reduce fp32 accumulation; ``record_arc_allreduce`` tracks the
     buffer actually handed to oneCCL so the ARC LL256 graph guard pads the
-    right byte size.
+    right byte size. Explicitly disabling SGLANG_XPU_ALLREDUCE_USE_FP32 restores
+    native BF16 communication, which can change model accuracy.
     """
-    if tensor.dtype == torch.bfloat16:
+    if tensor.dtype == torch.bfloat16 and envs.SGLANG_XPU_ALLREDUCE_USE_FP32.get():
         tmp = tensor.float()
         dist.all_reduce(tmp, group=group)
         record_arc_allreduce(group, tmp)
@@ -40,6 +46,12 @@ class XpuCommunicator:
         self.disabled = False
         self.group = group
         self.world_size = dist.get_world_size(self.group)
+        if not envs.SGLANG_XPU_ALLREDUCE_USE_FP32.get():
+            logger.warning(
+                "SGLANG_XPU_ALLREDUCE_USE_FP32=0 uses native BF16 all-reduce. "
+                "BF16 accumulation can lose small values through cancellation "
+                "and change model accuracy; validate your workload before deployment."
+            )
 
     def all_reduce(self, x: torch.Tensor) -> torch.Tensor:
         xpu_all_reduce_in_place(x, self.group)
