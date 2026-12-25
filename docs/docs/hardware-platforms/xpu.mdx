@@ -178,6 +178,18 @@ sglang serve                         \
 
 To run the vision encoder and the language model of a multimodal model as separate servers, see [EPD disaggregation on Intel XPU](/docs/advanced_features/epd_disaggregation#intel-xpu).
 
+### Tensor-parallel reduction precision
+
+BF16 tensor-parallel reductions accumulate in FP32 on XPU to avoid cancellation
+from intermediate BF16 rounding. Large contiguous tensors that split evenly
+across the process group use FP32 reduce-scatter followed by BF16 all-gather.
+The gathered shards are rounded only after reduction, reducing communication
+without returning to BF16 accumulation.
+
+Decode-sized tensors keep the existing FP32 all-reduce and ARC graph-capture
+guard, avoiding the overhead of a second collective. Noncontiguous tensors,
+uneven splits, and single-rank groups also keep the existing path.
+
 ## MXFP4 MoE Quantization
 
 Native MXFP4 MoE checkpoints (OCP microscaling FP4: packed `e2m1` weights plus

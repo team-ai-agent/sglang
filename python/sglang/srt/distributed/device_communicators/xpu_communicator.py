@@ -6,10 +6,13 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
+from sglang.srt.distributed.utils import all_gather_single, reduce_scatter_single
 from sglang.srt.hardware_backend.xpu.graph_runner.arc_allreduce_guard import (
     record_arc_allreduce,
 )
 from sglang.srt.utils import is_xpu
+
+_BF16_SPLIT_REDUCTION_MIN_ELEMENTS = 1 << 20
 
 
 def xpu_all_reduce_in_place(tensor: torch.Tensor, group: ProcessGroup) -> None:
@@ -18,12 +21,27 @@ def xpu_all_reduce_in_place(tensor: torch.Tensor, group: ProcessGroup) -> None:
     oneCCL reduces bf16 tensors in bf16 along the ring/tree, which accumulates
     bf16 rounding error and can suffer catastrophic cancellation across TP
     ranks. Upcasting bf16 to fp32 before the collective matches CUDA's
-    custom_all_reduce fp32 accumulation; ``record_arc_allreduce`` tracks the
-    buffer actually handed to oneCCL so the ARC LL256 graph guard pads the
-    right byte size.
+    custom_all_reduce fp32 accumulation. Large contiguous tensors use fp32
+    reduce-scatter followed by bf16 all-gather: rounding happens only after
+    reduction, but the dissemination phase transfers half as many bytes.
+    Small tensors retain one collective and the ARC LL256 capture guard.
     """
     if tensor.dtype == torch.bfloat16:
         tmp = tensor.float()
+        if (
+            tensor.numel() >= _BF16_SPLIT_REDUCTION_MIN_ELEMENTS
+            and tensor.is_contiguous()
+        ):
+            world_size = dist.get_world_size(group)
+            if world_size > 1 and tensor.numel() % world_size == 0:
+                shard = torch.empty(
+                    tensor.numel() // world_size,
+                    dtype=torch.float32,
+                    device=tensor.device,
+                )
+                reduce_scatter_single(shard, tmp.view(-1), group=group)
+                all_gather_single(tensor.view(-1), shard.to(tensor.dtype), group=group)
+                return
         dist.all_reduce(tmp, group=group)
         record_arc_allreduce(group, tmp)
         tensor.copy_(tmp)
