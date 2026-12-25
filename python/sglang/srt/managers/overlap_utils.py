@@ -17,7 +17,7 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_spec,
 )
-from sglang.srt.utils import is_cuda, is_hip, is_npu
+from sglang.srt.utils import is_cuda, is_hip, is_npu, is_xpu
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +74,7 @@ def decide_needs_confidence_relay() -> bool:
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_npu = is_npu()
+_is_xpu = is_xpu()
 
 # Token-buf consume tracking: init to -1, assert non-negative on gather,
 # write -1 back. Catches "gather without intermediate stash" bugs. CI enables
@@ -251,7 +252,7 @@ class ConfidenceRelay(msgspec.Struct):
         self.confidence_buf = torch.empty(
             (self.req_pool_size, gamma), dtype=torch.float32, device=self.device
         )
-        if _is_cuda or _is_npu:
+        if _is_cuda or _is_npu or _is_xpu:
             depth = CONFIDENCE_RELAY_RING_DEPTH
             self.conf_ring = torch.empty(
                 (depth, self.req_pool_size, gamma),
@@ -362,9 +363,10 @@ class FutureMap:
             self.new_seq_lens_buf = torch.empty(
                 (self.req_pool_size,), dtype=torch.int64, device=self.device
             )
-        # CUDA and NPU update the pinned seq-lens mirror after publish
-        # on a private D2H stream, independently of the schedule stream.
-        if _is_cuda or _is_npu:
+        # CUDA, NPU and XPU update the pinned seq-lens mirror after publish
+        # on a private D2H stream, independently of the schedule stream: the
+        # host then waits for the publish, not for the forward's tail.
+        if _is_cuda or _is_npu or _is_xpu:
             self.new_seq_lens_cpu_pinned = torch.empty(
                 (self.req_pool_size,), dtype=torch.int64, pin_memory=True
             )
@@ -387,6 +389,12 @@ class FutureMap:
         self.accept_lens_buf: Optional[torch.Tensor] = None
 
         self.publish_ready = None  # lazy device.Event(); only spec_v2 needs it
+        # XPU runs a copy submitted on the private stream after the work the
+        # forward stream queued before it, so a copy issued at resolve would
+        # wait for the forward's tail. XPU issues it at publish instead and
+        # resolve waits for this event.
+        self._seq_lens_d2h_at_publish = _is_xpu and needs_cpu_seq_lens
+        self._seq_lens_d2h_done = None
         # Debug consume-once state: armed by a recording publish, consumed by
         # resolve; arm/consume strictly alternate across all batch interleavings.
         self._publish_fresh = False
@@ -723,14 +731,7 @@ class FutureMap:
         if self.fwd_prepare_d2h_stream is None or self.publish_ready is None:
             fresh_cpu = fresh.cpu()  # bootstrap / non-CUDA
         else:
-            self.fwd_prepare_d2h_stream.wait_event(self.publish_ready)
-            with torch.get_device_module(self.device).stream(
-                self.fwd_prepare_d2h_stream
-            ):
-                self.new_seq_lens_cpu_pinned.copy_(
-                    self.new_seq_lens_buf, non_blocking=True
-                )
-            self.fwd_prepare_d2h_stream.synchronize()
+            self._pull_seq_lens_cpu()
             fresh_cpu = self.new_seq_lens_cpu_pinned[batch.mix_running_indices_cpu]
         if batch.seq_lens_cpu is not None:
             seq_lens_cpu = batch.seq_lens_cpu.clone()
@@ -803,10 +804,7 @@ class FutureMap:
 
         # Mechanism: don't sync the schedule stream; gate a private stream on the
         # publish event and copy into the static pinned buffer.
-        self.fwd_prepare_d2h_stream.wait_event(self.publish_ready)
-        with torch.get_device_module(self.device).stream(self.fwd_prepare_d2h_stream):
-            self.new_seq_lens_cpu_pinned.copy_(self.new_seq_lens_buf, non_blocking=True)
-        self.fwd_prepare_d2h_stream.synchronize()
+        self._pull_seq_lens_cpu()
 
         # FIXME: fi == batch.req_pool_indices; unify future_indices and req_pool_indices.
         batch.seq_lens_cpu = self.new_seq_lens_cpu_pinned[batch.req_pool_indices_cpu]
@@ -815,6 +813,20 @@ class FutureMap:
             # After the D2H copy completed (synchronize above), so the pinned
             # mirror is not poisoned.
             _assert_nonneg_and_invalidate(batch.seq_lens, self.new_seq_lens_buf, fi)
+
+    def _issue_seq_lens_d2h(self) -> None:
+        stream = self.fwd_prepare_d2h_stream
+        stream.wait_event(self.publish_ready)
+        with torch.get_device_module(self.device).stream(stream):
+            self.new_seq_lens_cpu_pinned.copy_(self.new_seq_lens_buf, non_blocking=True)
+
+    def _pull_seq_lens_cpu(self) -> None:
+        """Bring the pinned seq-lens mirror up to the last publish."""
+        if self._seq_lens_d2h_at_publish:
+            self._seq_lens_d2h_done.synchronize()
+            return
+        self._issue_seq_lens_d2h()
+        self.fwd_prepare_d2h_stream.synchronize()
 
     def publish(
         self,
@@ -841,6 +853,13 @@ class FutureMap:
                 self.publish_ready = torch.get_device_module(self.device).Event()
             self.publish_ready.record()
             self._publish_fresh = True
+            if self._seq_lens_d2h_at_publish:
+                self._issue_seq_lens_d2h()
+                if self._seq_lens_d2h_done is None:
+                    self._seq_lens_d2h_done = torch.get_device_module(
+                        self.device
+                    ).Event()
+                self._seq_lens_d2h_done.record(self.fwd_prepare_d2h_stream)
         if publish_confidence:
             self.confidence_relay.issue_ring_copy(
                 stream=self.fwd_prepare_d2h_stream,

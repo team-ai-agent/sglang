@@ -2389,7 +2389,9 @@ class HybridLinearAttnBackend(AttentionBackend):
     ):
         if dst is None or src is None or step_indices_raw.numel() == 0:
             return
-        if dst.is_cuda and src.is_cuda:
+        # The fused kernel masks invalid rows on device; the indexed fallback
+        # below syncs the host on nonzero().
+        if (dst.is_cuda and src.is_cuda) or (dst.is_xpu and src.is_xpu):
             fused_mamba_state_scatter_with_mask(
                 dst,
                 src,

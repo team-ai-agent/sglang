@@ -2534,6 +2534,30 @@ def _set_mha_kv_buffer_prefix_valid(
     if commit_lens.dtype != torch.int32:
         commit_lens = commit_lens.to(torch.int32)
 
+    if (
+        _is_xpu
+        and cache_k.is_xpu
+        and cache_k.dtype == pool.dtype
+        and cache_v.dtype == pool.dtype
+        and pool.v_row_dim == pool.row_dim
+    ):
+        # A same-dtype commit is a byte copy: the tiled kernel masks rows by
+        # commit_lens on device, where the indexed write below would sync the
+        # host on nonzero() once per layer.
+        _set_kv_buffer_prefix_valid_impl(
+            cache_k.contiguous().view(pool.store_dtype),
+            cache_v.contiguous().view(pool.store_dtype),
+            pool.k_buffer[layer_id - pool.start_layer],
+            pool.v_buffer[layer_id - pool.start_layer],
+            loc_2d,
+            commit_lens,
+            row_dim=pool.row_dim,
+            store_dtype=pool.store_dtype,
+            page_size=pool.page_size if pool.use_hnd else 1,
+            head_dim=pool.head_dim,
+        )
+        return
+
     if not (_is_cuda or _is_hip):
         row_offsets = torch.arange(loc_2d.shape[1], device=loc_2d.device)
         valid_mask = row_offsets[None, :] < commit_lens.to(torch.int64)[:, None]
