@@ -9,6 +9,7 @@ here is CPU/meta-device only -- no weights, no GPU.
 import json
 import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -649,6 +650,7 @@ class TestLTX25DevVariant(unittest.TestCase):
         class _Args:
             model_variant = variant
             component_paths: dict = {}
+            revision = None
 
         return _Args()
 
@@ -672,6 +674,151 @@ class TestLTX25DevVariant(unittest.TestCase):
         # Must not raise, and must not overwrite the caller's choice.
         cls._maybe_route_dev_transformer("/nonexistent/model", args)
         self.assertEqual(args.component_paths["transformer"], "/some/other/transformer")
+
+    def test_hub_variants_resolve_snapshot_for_both_pipelines(self):
+        from sglang.multimodal_gen.runtime.pipelines.ltx_2_pipeline import (
+            LTX2Pipeline,
+            LTX2TwoStagePipeline,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            full_path = Path(tmp) / "transformer_full"
+            full_path.mkdir()
+            for cls in (LTX2Pipeline, LTX2TwoStagePipeline):
+                for variant in ("dev", "full", "sft", "DEV"):
+                    with self.subTest(pipeline=cls.__name__, variant=variant):
+                        args = self._args(variant)
+                        args.revision = "pinned-revision"
+                        with mock.patch(
+                            "sglang.multimodal_gen.runtime.utils.hf_diffusers_utils.snapshot_download",
+                            return_value=tmp,
+                        ) as download:
+                            cls._maybe_route_dev_transformer(
+                                "Lightricks/LTX-2.5-Diffusers", args
+                            )
+                        download.assert_called_once_with(
+                            repo_id="Lightricks/LTX-2.5-Diffusers",
+                            revision=args.revision,
+                            allow_patterns=["transformer_full/*"],
+                        )
+                        self.assertEqual(
+                            args.component_paths["transformer"], str(full_path)
+                        )
+
+    def test_partial_snapshot_downloads_unindexed_component(self):
+        cls = self._pipeline_cls()
+        for state in ("distilled-only", "config-only", "missing-shard"):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as tmp:
+                args = self._args("dev")
+                (Path(tmp) / "model_index.json").write_text(
+                    json.dumps(
+                        {"transformer": ["diffusers", "LTX2VideoTransformer3DModel"]}
+                    )
+                )
+                (Path(tmp) / "transformer").mkdir()
+                full_path = Path(tmp) / "transformer_full"
+                if state != "distilled-only":
+                    full_path.mkdir()
+                    (full_path / "config.json").write_text("{}")
+                if state == "missing-shard":
+                    (full_path / "model-00001-of-00002.safetensors").touch()
+
+                def download_component(**kwargs):
+                    full_path.mkdir(exist_ok=True)
+                    (full_path / "config.json").write_text("{}")
+                    for shard in (1, 2):
+                        (full_path / f"model-{shard:05d}-of-00002.safetensors").touch()
+                    return tmp
+
+                with mock.patch(
+                    "sglang.multimodal_gen.runtime.utils.hf_diffusers_utils.snapshot_download",
+                    side_effect=download_component,
+                ) as download:
+                    cls._maybe_route_dev_transformer(
+                        "Lightricks/LTX-2.5-Diffusers", args
+                    )
+                download.assert_called_once()
+                self.assertEqual(args.component_paths["transformer"], str(full_path))
+                self.assertTrue(
+                    (full_path / "model-00002-of-00002.safetensors").is_file()
+                )
+
+    def test_cached_hub_snapshot_resolves_offline(self):
+        import huggingface_hub.constants
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "models--Lightricks--LTX-2.5-Diffusers"
+            snapshot = repo / "snapshots" / ("a" * 40)
+            full_path = snapshot / "transformer_full"
+            full_path.mkdir(parents=True)
+            (full_path / "config.json").write_text("{}")
+            (repo / "refs").mkdir()
+            (repo / "refs" / "main").write_text(snapshot.name)
+            args = self._args("dev")
+            with mock.patch.multiple(
+                huggingface_hub.constants,
+                HF_HUB_CACHE=tmp,
+                HF_HUB_OFFLINE=True,
+            ):
+                self._pipeline_cls()._maybe_route_dev_transformer(
+                    "Lightricks/LTX-2.5-Diffusers", args
+                )
+            self.assertEqual(args.component_paths["transformer"], str(full_path))
+
+    def test_local_checkpoint_does_not_download(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            full_path = Path(tmp) / "transformer_full"
+            full_path.mkdir()
+            args = self._args("dev")
+            with mock.patch(
+                "sglang.multimodal_gen.runtime.utils.hf_diffusers_utils.snapshot_download"
+            ) as download:
+                self._pipeline_cls()._maybe_route_dev_transformer(tmp, args)
+            download.assert_not_called()
+            self.assertEqual(args.component_paths["transformer"], str(full_path))
+
+    def test_distilled_and_explicit_override_do_not_download(self):
+        for variant, overrides in (
+            (None, {}),
+            ("distilled", {}),
+            ("dev", {"transformer": "/custom/transformer"}),
+        ):
+            with self.subTest(variant=variant, overrides=overrides):
+                args = self._args(variant)
+                args.component_paths = dict(overrides)
+                with mock.patch(
+                    "sglang.multimodal_gen.runtime.utils.hf_diffusers_utils.snapshot_download"
+                ) as download:
+                    self._pipeline_cls()._maybe_route_dev_transformer(
+                        "Lightricks/LTX-2.5-Diffusers", args
+                    )
+                download.assert_not_called()
+                self.assertEqual(args.component_paths, overrides)
+
+    def test_hub_snapshot_without_dev_component_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = self._args("dev")
+            with mock.patch(
+                "sglang.multimodal_gen.runtime.utils.hf_diffusers_utils.snapshot_download",
+                return_value=tmp,
+            ):
+                with self.assertRaisesRegex(ValueError, "transformer_full"):
+                    self._pipeline_cls()._maybe_route_dev_transformer(
+                        "Lightricks/LTX-2.5-Diffusers", args
+                    )
+            self.assertEqual(args.component_paths, {})
+
+    def test_hub_download_error_is_not_hidden(self):
+        args = self._args("dev")
+        with mock.patch(
+            "sglang.multimodal_gen.runtime.utils.hf_diffusers_utils.snapshot_download",
+            side_effect=ConnectionError("model hub unavailable"),
+        ):
+            with self.assertRaisesRegex(ConnectionError, "model hub unavailable"):
+                self._pipeline_cls()._maybe_route_dev_transformer(
+                    "Lightricks/LTX-2.5-Diffusers", args
+                )
+        self.assertEqual(args.component_paths, {})
 
 
 if __name__ == "__main__":
