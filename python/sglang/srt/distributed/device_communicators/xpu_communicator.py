@@ -18,7 +18,9 @@ from sglang.srt.utils import is_xpu
 logger = logging.getLogger(__name__)
 
 
-def xpu_all_reduce_in_place(tensor: torch.Tensor, group: ProcessGroup) -> None:
+def xpu_all_reduce_in_place(
+    tensor: torch.Tensor, group: ProcessGroup, world_size: Optional[int] = None
+) -> None:
     """In-place all-reduce on XPU.
 
     oneCCL reduces bf16 tensors in bf16 along the ring/tree, which accumulates
@@ -27,8 +29,14 @@ def xpu_all_reduce_in_place(tensor: torch.Tensor, group: ProcessGroup) -> None:
     custom_all_reduce fp32 accumulation; ``record_arc_allreduce`` tracks the
     buffer actually handed to oneCCL so the ARC LL256 graph guard pads the
     right byte size.
+
+    Two ranks skip the upcast: each element is then one bf16 + bf16 addition,
+    whose fp32 sum is exact, so oneCCL's rounded bf16 sum is bit-identical to
+    the upcast result while moving half the bytes.
     """
-    if tensor.dtype == torch.bfloat16:
+    if world_size is None:
+        world_size = dist.get_world_size(group)
+    if tensor.dtype == torch.bfloat16 and world_size != 2:
         tmp = tensor.float()
         dist.all_reduce(tmp, group=group)
         record_arc_allreduce(group, tmp)
@@ -85,7 +93,7 @@ class XpuCommunicator:
         if self.symm_mem_comm is not None and self.symm_mem_comm.should_all_reduce(x):
             self.symm_mem_comm.all_reduce(x)
             return x
-        xpu_all_reduce_in_place(x, self.group)
+        xpu_all_reduce_in_place(x, self.group, self.world_size)
         return x
 
     def try_all_gather_into_tensor(

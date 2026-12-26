@@ -39,9 +39,38 @@ class TestXpuFp32AllReduce(CustomTestCase):
 
         with patch("torch.distributed.all_reduce", side_effect=fake_ar):
             x = torch.full((4, 8), 200.0, dtype=torch.bfloat16)
-            xpu_all_reduce_in_place(x, group)
+            xpu_all_reduce_in_place(x, group, world_size=4)
             self.assertEqual(x.dtype, torch.bfloat16)
             self.assertTrue(torch.equal(x, torch.ones_like(x)))
+
+    def test_two_ranks_reduce_bf16_directly(self):
+        group = MagicMock()
+        seen_dtypes = []
+
+        def _fake_ar(tensor, group=None):
+            seen_dtypes.append(tensor.dtype)
+            tensor.add_(torch.full_like(tensor, 0.5))
+
+        with (
+            patch("torch.distributed.all_reduce", side_effect=_fake_ar),
+            patch("torch.distributed.get_world_size", return_value=2),
+        ):
+            x = torch.full((4, 8), 200.0, dtype=torch.bfloat16)
+            xpu_all_reduce_in_place(x, group)
+        self.assertEqual(seen_dtypes, [torch.bfloat16])
+        self.assertTrue(torch.equal(x, torch.full_like(x, 200.5)))
+
+    def test_two_rank_bf16_sum_matches_the_fp32_upcast(self):
+        # Why two ranks may skip the upcast: bf16 + bf16 is exact in fp32, so the
+        # one rounding of a bf16 add equals rounding the fp32 sum.
+        gen = torch.Generator().manual_seed(0)
+        for scale in (1e-3, 1.0, 300.0):
+            a = (torch.randn(1 << 16, generator=gen) * scale).to(torch.bfloat16)
+            b = (torch.randn(1 << 16, generator=gen) * scale).to(torch.bfloat16)
+            b[:4096] = -a[:4096] * 1.001
+            self.assertTrue(
+                torch.equal((a.float() + b.float()).to(torch.bfloat16), a + b)
+            )
 
     def test_non_bf16_dtypes_are_not_upcast(self):
         group = MagicMock()
@@ -54,7 +83,7 @@ class TestXpuFp32AllReduce(CustomTestCase):
         with patch("torch.distributed.all_reduce", side_effect=_fake_ar):
             for dtype in (torch.float16, torch.float32, torch.int32):
                 x = torch.zeros((2, 4), dtype=dtype)
-                xpu_all_reduce_in_place(x, group)
+                xpu_all_reduce_in_place(x, group, world_size=4)
                 self.assertEqual(x.dtype, dtype)
                 self.assertTrue(torch.equal(x, torch.ones_like(x)))
 
@@ -94,7 +123,7 @@ class TestXpuFp32AllReduce(CustomTestCase):
             ),
         ):
             with arc_allreduce_graph_capture():
-                xpu_all_reduce_in_place(x, group)
+                xpu_all_reduce_in_place(x, group, world_size=4)
                 in_capture_body = False
 
         # N=1 capture of an 8192-byte fp32 all-reduce -> pads [2, 8192, 2].
