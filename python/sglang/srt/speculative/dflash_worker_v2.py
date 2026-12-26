@@ -768,6 +768,13 @@ class DFlashWorkerV2(BaseSpecWorker):
             has_own_lm_head=draft_config.has_own_lm_head,
             draft_tp_size=self.draft_parallel_layout.attn_tp_size,
         )
+        self._sampling_lm_head_fp8_xpu = False
+        if (
+            is_xpu()
+            and not draft_config.has_own_lm_head
+            and get_spec().speculative_token_map is None
+        ):
+            self._maybe_quantize_xpu_sampling_head()
         self.corrector = getattr(self.draft_model, "corrector", None)
         self._corrector_sampler: Optional[CorrectorDraftSampler] = None
         self._is_domino = draft_config.is_domino
@@ -2208,12 +2215,45 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         return int(resolved_id)
 
+    def _maybe_quantize_xpu_sampling_head(self) -> None:
+        """Draft from a private FP8 W8A16 copy of the target lm_head on XPU (up
+        to XPU_FP8_DRAFT_HEAD_MAX_ROWS rows, the shared BF16 head past that);
+        the target verifies with its own BF16 head."""
+        from sglang.srt.speculative.draft_lm_head_fp8_xpu import (
+            XPU_FP8_DRAFT_HEAD_MAX_ROWS,
+            make_xpu_fp8_draft_lm_head,
+            xpu_fp8_draft_lm_head_applies,
+        )
+
+        if not xpu_fp8_draft_lm_head_applies(self._sampling_lm_head):
+            return
+        self._sampling_lm_head = make_xpu_fp8_draft_lm_head(
+            self._sampling_lm_head,
+            memory_saver_adapter=self.draft_model_runner.memory_saver_adapter,
+            bf16_fallback_rows=XPU_FP8_DRAFT_HEAD_MAX_ROWS,
+        )
+        self._sampling_lm_head_fp8_xpu = True
+
     @in_draft_model_scope
     def refresh_weight_copies(self) -> None:
         """Re-copy derived weights after an online weight update (the hot-vocab
-        lm_head rows of --speculative-token-map)."""
+        lm_head rows of --speculative-token-map, the XPU FP8 draft head)."""
         if hasattr(self.draft_model, "refresh_hot_vocab"):
             self.draft_model.refresh_hot_vocab()
+        if self._sampling_lm_head_fp8_xpu:
+            from sglang.srt.speculative.draft_lm_head_fp8_xpu import (
+                refresh_xpu_fp8_draft_lm_head,
+            )
+            from sglang.srt.speculative.draft_lm_head_nvfp4 import (
+                refresh_draft_lm_head_from_target,
+            )
+
+            refresh_draft_lm_head_from_target(
+                head=self._sampling_lm_head,
+                target_model=self._target_worker.model_runner.model,
+                hot_token_id=None,
+                refresh_head=refresh_xpu_fp8_draft_lm_head,
+            )
 
     @in_draft_model_scope
     def _bind_hot_vocab(self) -> None:

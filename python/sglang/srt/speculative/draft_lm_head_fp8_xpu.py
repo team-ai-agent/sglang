@@ -1,4 +1,5 @@
-"""A draft-private FP8 W8A16 copy of the lm_head for MTP drafts on Intel XPU.
+"""A draft-private FP8 W8A16 copy of the lm_head for MTP and DFLASH drafts on
+Intel XPU.
 
 On BMG (Xe2) a decode-sized lm_head GEMM is bound by reading the BF16 weight;
 ``sgl_kernel.fp8_linear`` reads half the bytes and dequantizes in registers.
@@ -29,6 +30,9 @@ logger = logging.getLogger(__name__)
 
 _E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
 _PARAMS = ("weight", "weight_scale")
+# Rows up to which fp8_linear beats oneDNN's BF16 GEMM for a 2048-wide head of
+# 124K-248K rows on a B70; its next kernel tier is slower than BF16.
+XPU_FP8_DRAFT_HEAD_MAX_ROWS = 64
 
 
 def xpu_fp8_draft_lm_head_applies(head: nn.Module) -> bool:
@@ -72,7 +76,8 @@ def quantize_fp8_per_row(
 
 class XpuFp8DraftLmHeadMethod(QuantizeMethodBase):
     """Runs the FP8 draft copy; the inherited load hooks are no-ops, since a
-    weight reload's post-processing must not re-quantize it."""
+    weight reload's post-processing must not re-quantize it. A head built with
+    ``bf16_fallback_rows`` runs larger batches on its shared BF16 source."""
 
     def apply(
         self,
@@ -85,6 +90,12 @@ class XpuFp8DraftLmHeadMethod(QuantizeMethodBase):
         x_2d = x.reshape(-1, x.shape[-1])
         if x_2d.dtype != torch.bfloat16:
             x_2d = x_2d.to(torch.bfloat16)
+        fallback_rows = getattr(layer, "bf16_fallback_rows", None)
+        if fallback_rows is not None and x_2d.shape[0] > fallback_rows:
+            output = torch.matmul(x_2d, layer.bf16_fallback_weight.T)
+            if bias is not None:
+                output = output + bias
+            return output.view(*x.shape[:-1], output.shape[-1])
         output = fp8_linear(
             x_2d.contiguous(), layer.weight, layer.weight_scale, bias=bias
         )
@@ -95,8 +106,13 @@ def make_xpu_fp8_draft_lm_head(
     source: nn.Module,
     *,
     memory_saver_adapter: Optional[TorchMemorySaverAdapter] = None,
+    bf16_fallback_rows: Optional[int] = None,
 ) -> nn.Module:
-    """A copy of `source` (a BF16 ParallelLMHead) whose GEMM runs FP8 W8A16."""
+    """A copy of `source` (a BF16 ParallelLMHead) whose GEMM runs FP8 W8A16.
+
+    With ``bf16_fallback_rows`` the copy keeps a reference to the source's BF16
+    weight (for a head shared with the target, no extra memory) and runs inputs
+    of more rows through it."""
     weight = source.weight.data
     head = copy.copy(source)
     # Fresh registries so the copy never writes into the (possibly shared) source.
@@ -114,6 +130,9 @@ def make_xpu_fp8_draft_lm_head(
     head.params_dtype = weight.dtype
     head.output_size_per_partition, head.input_size_per_partition = weight.shape
     head.quant_method = XpuFp8DraftLmHeadMethod()
+    if bf16_fallback_rows is not None:
+        head.bf16_fallback_rows = int(bf16_fallback_rows)
+        head.bf16_fallback_weight = weight
     logger.info(
         "Draft lm_head quantized to FP8 (W8A16) for the draft: %s rows, "
         "%.2f GB -> %.2f GB.",

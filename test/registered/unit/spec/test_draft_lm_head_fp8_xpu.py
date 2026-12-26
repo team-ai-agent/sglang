@@ -78,6 +78,30 @@ class TestXpuFp8DraftLmHead(CustomTestCase):
             self.assertEqual(out.dtype, torch.bfloat16)
             self.assertLess(_rel_err(out, x.float() @ deq.T), 1e-2)
 
+    def test_bf16_fallback_past_the_row_limit(self):
+        from sgl_kernel import fp8_linear
+
+        source = _head()
+        head = make_xpu_fp8_draft_lm_head(source, bf16_fallback_rows=64)
+        self.assertEqual(head.bf16_fallback_weight.data_ptr(), source.weight.data_ptr())
+        x = torch.randn(65, 2048, device="xpu").to(torch.bfloat16)
+        self.assertTrue(
+            torch.equal(
+                head.quant_method.apply(head, x), torch.matmul(x, source.weight.T)
+            )
+        )
+        x = x[:64].contiguous()
+        self.assertTrue(
+            torch.equal(
+                head.quant_method.apply(head, x),
+                fp8_linear(x, head.weight, head.weight_scale),
+            )
+        )
+        # Without the option every batch runs FP8.
+        self.assertFalse(
+            hasattr(make_xpu_fp8_draft_lm_head(source), "bf16_fallback_rows")
+        )
+
     def test_copy_leaves_the_source_head_untouched(self):
         source = _head()
         before = source.weight.data.clone()
