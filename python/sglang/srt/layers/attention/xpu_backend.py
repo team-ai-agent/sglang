@@ -8,6 +8,11 @@ import torch
 from sglang.kernels.ops.attention.metadata import normal_decode_set_metadata
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.xpu.kernels.short_query_window_attention import (
+    short_query_window_attention,
+    short_query_window_attention_supported,
+)
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.flashattention_backend import (
     FlashAttentionMetadata,
@@ -476,6 +481,7 @@ class XPUAttentionBackend(AttentionBackend):
             )
 
         is_draft = model_runner.is_draft_worker
+        self.is_draft_worker = is_draft
         self.dcp_size = 1 if is_draft else get_parallel().attn_dcp_size
         self.dcp_rank = 0 if is_draft else get_parallel().attn_dcp_rank
         self.dcp_group = None
@@ -1232,6 +1238,39 @@ class XPUAttentionBackend(AttentionBackend):
                     block_ids=bidirectional_block_ids,
                     scale=layer.scaling,
                     softcap=layer.logit_cap,
+                )
+                return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+
+            if self._short_query_window_attn_applies(
+                layer=layer,
+                forward_batch=forward_batch,
+                window_size=window_size,
+                use_local_attn=use_local_attn,
+                bidirectional_block_ids=bidirectional_block_ids,
+                has_kv_descale=k_descale is not None,
+                kwargs=kwargs,
+                max_seqlen_q=max_seqlen_q,
+                key_cache=key_cache,
+                q=q,
+            ):
+                o = short_query_window_attention(
+                    q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    key_cache,
+                    value_cache,
+                    page_table,
+                    cache_seqlens,
+                    cu_seqlens_q,
+                    max_seqlen_q,
+                    layer.scaling,
+                    window_size[0],
+                    0 if causal_arg else window_size[1],
+                    out=(
+                        forward_batch._attn_output.view(
+                            -1, layer.tp_q_head_num, layer.v_head_dim
+                        )
+                        if forward_batch._attn_output is not None
+                        else None
+                    ),
                 )
                 return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
@@ -2664,6 +2703,48 @@ class XPUAttentionBackend(AttentionBackend):
         if ring:
             bs = int(req_pool_indices.numel())
             self._fill_ring_page_table(req_pool_indices, metadata.page_table[:bs])
+
+    def _short_query_window_attn_applies(
+        self,
+        *,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        window_size: tuple[int, int],
+        use_local_attn: bool,
+        bidirectional_block_ids: Optional[torch.Tensor],
+        has_kv_descale: bool,
+        kwargs: dict,
+        max_seqlen_q: int,
+        key_cache: torch.Tensor,
+        q: torch.Tensor,
+    ) -> bool:
+        """A DFLASH-style draft block (a draft worker's TARGET_VERIFY): a
+        sliding-window attention of a few rows per request, which the
+        split-window kernel spreads over the GPU instead of one Q tile per
+        (request, head)."""
+        return (
+            self.is_draft_worker
+            and forward_batch.forward_mode.is_target_verify()
+            and envs.SGLANG_XPU_SHORT_QUERY_WINDOW_ATTN.get()
+            and not use_local_attn
+            and not layer.is_cross_attention
+            and not layer.logit_cap
+            and bidirectional_block_ids is None
+            and not has_kv_descale
+            and "sinks" not in kwargs
+            and "alibi_slopes" not in kwargs
+            and short_query_window_attention_supported(
+                max_seqlen_q=max_seqlen_q,
+                num_q_heads=layer.tp_q_head_num,
+                num_kv_heads=layer.tp_k_head_num,
+                head_dim=layer.head_dim,
+                v_head_dim=layer.v_head_dim,
+                page_size=key_cache.shape[1],
+                window_left=window_size[0],
+                kv_dtype=key_cache.dtype,
+                q_dtype=q.dtype,
+            )
+        )
 
     def set_draft_kv_ring(self, ring: DFlashDraftKVRing) -> None:
         """Read a DFLASH draft's KV from its paged ring: each request's pages

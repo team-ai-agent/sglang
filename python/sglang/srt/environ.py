@@ -381,6 +381,10 @@ class Envs:
     SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4 = EnvBool(False)
     # MTP/EAGLE drafts on XPU read a private FP8 (W8A16) copy of the lm_head.
     SGLANG_DISABLE_XPU_DRAFT_LM_HEAD_FP8 = EnvBool(False)
+    # XPU: sliding-window attention of a few query rows per request (the
+    # DFLASH draft block) runs the split-window Triton kernel instead of the
+    # sgl-kernel-xpu prefill kernel.
+    SGLANG_XPU_SHORT_QUERY_WINDOW_ATTN = EnvBool(True)
     # XPU: QSA chunk prefill over an MXFP4 KV pool runs the transposed
     # Xe2 DPAS Triton kernel (_sparse_gqa_chunk_prefill_mxfp4_t); False falls
     # back to the generic FP4 kernel.
