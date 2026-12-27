@@ -18,6 +18,18 @@ if TYPE_CHECKING:
 
 class IntelAMXAttnBackend(AttentionBackend):
     def __init__(self, model_runner: ModelRunner):
+        if (
+            model_runner.spec_algorithm.is_ngram()
+            and model_runner.sliding_window_size is not None
+            and model_runner.sliding_window_size >= 0
+        ):
+            raise ValueError(
+                "--speculative-algorithm NGRAM is not supported with sliding "
+                "window attention by the intel_amx CPU attention backend: "
+                "the CPU kernel cannot combine tree masks with sliding windows. "
+                "Remove --speculative-algorithm NGRAM to serve this model on CPU."
+            )
+
         import sgl_kernel  # noqa: F401
 
         super().__init__()
