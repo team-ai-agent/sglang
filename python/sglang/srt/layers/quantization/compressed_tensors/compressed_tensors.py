@@ -906,9 +906,21 @@ class CompressedTensorsConfig(QuantizationConfig):
 
         if is_activation_quantization_format(quant_format):
             if self._is_fp4a16_nvfp4(weight_quant, input_quant):
+                if _is_xpu:
+                    from sglang.srt.hardware_backend.xpu.quantization.nvfp4 import (
+                        XPUCompressedTensorsW4A16Fp4,
+                    )
+
+                    return XPUCompressedTensorsW4A16Fp4()
                 return CompressedTensorsW4A16Fp4()
 
             if self._is_fp4a4_nvfp4(weight_quant, input_quant):
+                if _is_xpu:
+                    from sglang.srt.hardware_backend.xpu.quantization.nvfp4 import (
+                        XPUCompressedTensorsW4A16Fp4,
+                    )
+
+                    return XPUCompressedTensorsW4A16Fp4(has_input_global_scale=True)
                 is_fp4a4_nvfp4_supported = self._check_scheme_supported(
                     CompressedTensorsW4A4Fp4.get_min_capability(), error=False
                 )
@@ -1205,9 +1217,23 @@ class CompressedTensorsConfig(QuantizationConfig):
                     logger.info_once("Using NPUCompressedTensorsW4A16Int4DynamicMoE")
                     return NPUCompressedTensorsW4A16Int4DynamicMoE(self)
         elif self._is_fp4a16_nvfp4(weight_quant, input_quant):
+            if _is_xpu:
+                from sglang.srt.hardware_backend.xpu.quantization.nvfp4 import (
+                    XPUCompressedTensorsW4A16Nvfp4MoE,
+                )
+
+                logger.info_once("Using XPUCompressedTensorsW4A16Nvfp4MoE")
+                return XPUCompressedTensorsW4A16Nvfp4MoE()
             logger.info_once("Using CompressedTensorsW4A16Nvfp4MoE")
             return CompressedTensorsW4A16Nvfp4MoE()
         elif self._is_fp4a4_nvfp4(weight_quant, input_quant):
+            if _is_xpu:
+                from sglang.srt.hardware_backend.xpu.quantization.nvfp4 import (
+                    XPUCompressedTensorsW4A16Nvfp4MoE,
+                )
+
+                logger.info_once("Using XPUCompressedTensorsW4A16Nvfp4MoE")
+                return XPUCompressedTensorsW4A16Nvfp4MoE(has_input_global_scale=True)
             if self._check_scheme_supported(
                 CompressedTensorsW4A4Nvfp4MoE.get_min_capability(), error=False
             ):
