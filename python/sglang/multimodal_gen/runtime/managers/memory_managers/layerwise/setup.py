@@ -28,6 +28,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy imp
     LAYERWISE_OFFLOAD,
     ComponentResidencyError,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -115,6 +116,12 @@ def configure_layerwise_offload_modules(
 
     Returns a list of component names of modules configured to be layerwise-offload
     """
+
+    if current_platform.is_cpu():
+        logger.info(
+            "Skipping layerwise offload on CPU: weights are already in host memory."
+        )
+        return []
 
     # components which has already been configured to be layerwise-offload
     configured_component_names: list[str] = []
