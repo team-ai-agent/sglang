@@ -47,12 +47,13 @@ class InternlmDetector(BaseFormatDetector):
 
     def __init__(self):
         super().__init__()
-        self.bot_token = "<|action_start|> <|plugin|>"
+        self.bot_token = "<|action_start|><|plugin|>"
+        self.legacy_bot_token = "<|action_start|> <|plugin|>"
         self.eot_token = "<|action_end|>"
 
     def has_tool_call(self, text: str) -> bool:
         """Check if the text contains an InternLM format tool call."""
-        has_call = self.bot_token in text
+        has_call = self.bot_token in text or self.legacy_bot_token in text
         return has_call
 
     def get_arguments(self, obj):
@@ -74,6 +75,7 @@ class InternlmDetector(BaseFormatDetector):
         :return: StreamingParseResult with normal text and parsed tool calls.
         """
 
+        text = text.replace(self.legacy_bot_token, self.bot_token)
         # Find the first occurrence of tool call marker to extract normal text
         idx = text.find(self.bot_token)
         normal_text = text[:idx].strip() if idx != -1 else text
@@ -158,14 +160,18 @@ class InternlmDetector(BaseFormatDetector):
         Streaming incremental parsing for InternLM format.
         """
         self._buffer += new_text
+        self._buffer = self._buffer.replace(self.legacy_bot_token, self.bot_token)
         current_text = self._buffer
 
         # Check if we don't have a tool call start marker
         start = current_text.find(self.bot_token)
         if start == -1:
             # No tool call marker found
-            # Check if buffer could be partial start of bot_token
-            if self._ends_with_partial_token(current_text, self.bot_token):
+            # Check if buffer could be partial start of bot_token or legacy_bot_token
+            if any(
+                self._ends_with_partial_token(current_text, token)
+                for token in (self.bot_token, self.legacy_bot_token)
+            ):
                 # Might be partial start token, keep buffering
                 return StreamingParseResult()
 
