@@ -352,6 +352,62 @@ Detailed parameter descriptions are available via the command:
 python -m sglang.benchmark.server_traffic -h
 ```
 
+### Comparing INT4 Prefill Performance
+
+When comparing CPU releases, keep the model revision, router version, CPU
+binding, warmup count, input/output lengths, and concurrency identical. Record
+both `sglang-kernel-cpu` and `intel-openmp` versions; changing both at once does
+not establish which dependency caused a regression.
+
+Check mean TTFT separately from inter-token latency and output throughput,
+and include prefill batches that span multiple row panels. Validate numerical
+correctness after rebuilding the CPU kernel, for example:
+
+```bash Command
+OMP_NUM_THREADS=32 python -m unittest discover \
+    -s test/registered/cpu -p test_int4_prefill.py
+```
+
+#### v1.0.1 INT4 Prefill Hotfix
+
+The v1.0.1 Xeon image's INT4 kernel reduced the row panel from 128 to 32,
+increasing GEMM setup overhead during prefill. The release backport restores
+the larger panel without changing quantization, weight packing, or small-batch
+decode dispatch. It is restricted to the verified v1.0.1 source revision;
+newer main kernels use a different INT4 implementation and are left unchanged.
+No OpenMP downgrade is required. The dedicated hotfix derives from the
+immutable v1.0.1 image, preserves its runtime dependencies, and recompiles
+only the CPU kernel. The normal Xeon Dockerfile is unchanged; avoid rebuilding
+the entire runtime when validating this release-specific fix.
+
+Build from a checkout containing this hotfix:
+
+```bash Command
+cd docker
+docker build -f xeon_int4_prefill_hotfix.Dockerfile \
+    -t sglang-cpu:v1.0.1-int4-prefill-hotfix .
+```
+
+With Podman, add `--format docker` so the Dockerfile's Bash `SHELL`
+directive is honored. Install `sglang-router==0.3.2` inside the rebuilt image
+when reproducing the router-based workload.
+
+The release checkout inside the image predates the new regression test.
+Run the test from this checkout against the built image:
+
+```bash Command
+docker run --rm --entrypoint /opt/.venv/bin/python \
+    --mount type=bind,src="$(pwd)/../test/registered/cpu/test_int4_prefill.py",dst=/tmp/test_int4_prefill.py,readonly \
+    -e OMP_NUM_THREADS=32 sglang-cpu:v1.0.1-int4-prefill-hotfix \
+    /tmp/test_int4_prefill.py
+```
+
+`SGLANG_CPU_BASE_IMAGE` can point to a registry mirror of the same release.
+Another source revision or an incompatible patch target fails the build
+explicitly. Deploy the rebuilt image with the original router, model revision,
+CPU binding, and benchmark settings, then compare TTFT, decode latency,
+throughput, and accuracy separately.
+
 Additionally, requests can be formatted using
 [the OpenAI Completions API](../basic_usage/openai_api_completions)
 and sent via the command line (e.g., using `curl`) or through your own scripts.
