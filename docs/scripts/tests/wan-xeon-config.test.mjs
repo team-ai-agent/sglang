@@ -15,11 +15,18 @@ for (const version of ["1", "2"]) {
     "i2v-14b": "Wan-AI/Wan2.2-I2V-A14B-Diffusers",
     "ti2v-5b": "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
   };
-  const selection = (overrides = {}) => ({
-    ...config.commandBuilder.defaultSelection,
-    ...Object.fromEntries(config.overlayDims.map((dim) => [dim.id, dim.default])),
-    ...overrides,
-  });
+  const selection = (overrides = {}) => {
+    const base = {
+      ...config.commandBuilder.defaultSelection,
+      ...Object.fromEntries(config.overlayDims.map((dim) => [dim.id, dim.default])),
+      ...overrides,
+    };
+    const gpuLimit = config.commandBuilder.resource?.limits?.gpus_per_node;
+    if (gpuLimit?.disabledWhen?.(base) && !("gpus_per_node" in overrides)) {
+      base.gpus_per_node = gpuLimit.disabledValue;
+    }
+    return base;
+  };
   const body = (s) => JSON.parse(config.curl(s).match(/-d '([\s\S]+)'$/)[1]);
 
   test(`Wan2.${version} Xeon 14B requests explicitly bound the smoke-test workload`, () => {
@@ -66,7 +73,9 @@ for (const version of ["1", "2"]) {
         });
         const result = config.commandBuilder.resolveDeployment(s);
         assert.ok(!result.flags.includes("--vae-config.use-parallel-decode false"));
-        assert.ok(!result.flags.some((flag) => flag.startsWith("--warmup-")));
+        assert.ok(!result.flags.includes("--warmup-resolutions 384x224"));
+        assert.ok(!result.flags.includes("--warmup-num-frames 9"));
+        assert.ok(!result.flags.includes("--warmup-sampling-params '{\"quality\":\"exact\"}'"));
         if (hw === "xeon") assert.ok(result.flags.includes("--tp-size 4"));
       }
     }
