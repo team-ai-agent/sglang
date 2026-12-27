@@ -91,7 +91,9 @@ def causal_conv1d_fn(
         # The CPU kernel expects x to be contiguous in [..., seqlen, dim] layout.
         if not x.transpose(-1, -2).is_contiguous():
             x = x.transpose(-1, -2).contiguous().transpose(-1, -2)
-        weight = (weight if weight.dtype == x.dtype else weight.to(x.dtype)).contiguous()
+        weight = (
+            weight if weight.dtype == x.dtype else weight.to(x.dtype)
+        ).contiguous()
         if bias is not None:
             bias = (bias if bias.dtype == x.dtype else bias.to(x.dtype)).contiguous()
         if has_initial_state is not None and has_initial_state.dtype != torch.bool:
@@ -193,7 +195,9 @@ def causal_conv1d_update(
         if squeeze:
             x = x.squeeze(-1)
         assert cache_seqlens is None, "CPU causal_conv1d_update has no circular buffer"
-        weight = (weight if weight.dtype == x.dtype else weight.to(x.dtype)).contiguous()
+        weight = (
+            weight if weight.dtype == x.dtype else weight.to(x.dtype)
+        ).contiguous()
         if bias is not None:
             bias = (bias if bias.dtype == x.dtype else bias.to(x.dtype)).contiguous()
         if x.dim() == 2:

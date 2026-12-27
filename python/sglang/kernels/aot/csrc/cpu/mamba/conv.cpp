@@ -1,3 +1,5 @@
+#include <type_traits>
+
 #include "common.h"
 #include "gemm.h"
 #include "vec.h"
@@ -52,31 +54,32 @@ inline void update_conv_state(
 }
 
 // A : [M, BLOCK_N]
-// B : [BLOCK_N, 4], prepacked as [2, BLOCK_N, 2] (width 3 is left zero-padded to 4)
+// B : [BLOCK_N, 4], prepacked as [2, BLOCK_N, 2] (BF16) or [4, BLOCK_N] (FP32)
+//     (width 3 is left zero-padded to 4)
 // C : [M, BLOCK_N]
 // bias : [BLOCK_N]
 //
 // lda : leading dimension of `input` and `out`
 //
-template <typename scalar_t, int K, int BLOCK_N, bool has_bias, bool has_silu>
+template <typename scalar_t, typename weight_t, int K, int BLOCK_N, bool has_bias, bool has_silu>
 struct tinygemm_kernel {
   static inline void apply(
       const scalar_t* __restrict__ A,
-      const scalar_t* __restrict__ B,
+      const weight_t* __restrict__ B,
       scalar_t* __restrict__ C,
-      const scalar_t* __restrict__ bias,
+      const weight_t* __restrict__ bias,
       const scalar_t* __restrict__ conv_states,
       bool has_initial_state,
       int64_t M,
       int64_t lda,
       bool is_first_token) {
-    TORCH_CHECK(false, "tinygemm_kernel_nn: scalar path not implemented!");
+    TORCH_CHECK(false, "tinygemm_kernel: scalar path not implemented!");
   }
 };
 
 #if defined(CPU_CAPABILITY_AVX512)
 template <int K, int BLOCK_N, bool has_bias, bool has_silu>
-struct tinygemm_kernel<at::BFloat16, K, BLOCK_N, has_bias, has_silu> {
+struct tinygemm_kernel<at::BFloat16, at::BFloat16, K, BLOCK_N, has_bias, has_silu> {
   static inline void apply(
       const at::BFloat16* __restrict__ A,
       const at::BFloat16* __restrict__ B,
@@ -205,17 +208,109 @@ struct tinygemm_kernel<at::BFloat16, K, BLOCK_N, has_bias, has_silu> {
 #undef MM512_PACK_A
   }
 };
+
+// BF16 activation with FP32 weight packed as [BLOCK_N/32, 4, 32] (K == 3 left zero-padded to 4)
+template <int K, int BLOCK_N, bool has_bias, bool has_silu>
+struct tinygemm_kernel<at::BFloat16, float, K, BLOCK_N, has_bias, has_silu> {
+  static inline void apply(
+      const at::BFloat16* __restrict__ A,
+      const float* __restrict__ B,
+      at::BFloat16* __restrict__ C,
+      const float* __restrict__ bias,
+      const at::BFloat16* __restrict__ conv_states,
+      bool has_initial_state,
+      int64_t M,
+      int64_t lda,
+      bool is_first_token) {
+    static_assert(K == 3 || K == 4, "tinygemm_kernel supports only K == 3 or K == 4");
+    constexpr int ROWS = 4;
+    constexpr int kStartRow = ROWS - K;
+    constexpr int COLS = BLOCK_N / block_size_n();
+    constexpr int ldb = block_size_n() * ROWS;
+
+    __m512i va[ROWS * COLS];
+    __m512 vb0[ROWS * COLS];
+    __m512 vb1[ROWS * COLS];
+    __m512 vc[COLS * 2];
+
+    auto load_a = [&](int64_t idx, int col) -> __m512i {
+      if (idx < 0 && is_first_token) {
+        return has_initial_state ? _mm512_loadu_si512(conv_states + (idx + K - 1) * lda + col * 32)
+                                 : _mm512_setzero_si512();
+      }
+      return _mm512_loadu_si512(A + idx * lda + col * 32);
+    };
+
+    Unroll<COLS>{}([&](auto col) {
+      if constexpr (K == 4) {
+        va[1 * COLS + col] = load_a(-3, col);
+      }
+      va[2 * COLS + col] = load_a(-2, col);
+      va[3 * COLS + col] = load_a(-1, col);
+    });
+
+    Unroll<K * COLS>{}([&](auto i) {
+      constexpr int row = kStartRow + i / COLS;
+      constexpr int col = i % COLS;
+      vb0[row * COLS + col] = _mm512_loadu_ps(B + col * ldb + row * 32);
+      vb1[row * COLS + col] = _mm512_loadu_ps(B + col * ldb + row * 32 + 16);
+    });
+
+    using fVec = at::vec::Vectorized<float>;
+    using bVec = at::vec::Vectorized<at::BFloat16>;
+
+    for (int64_t m = 0; m < M; ++m) {
+      Unroll<COLS>{}([&](auto col) {
+        if constexpr (K == 4) {
+          va[0 * COLS + col] = va[1 * COLS + col];
+        }
+        va[1 * COLS + col] = va[2 * COLS + col];
+        va[2 * COLS + col] = va[3 * COLS + col];
+        va[3 * COLS + col] = load_a(m, col);
+      });
+
+      Unroll<COLS>{}([&](auto col) {
+        if constexpr (has_bias) {
+          vc[col * 2 + 0] = _mm512_loadu_ps(bias + col * 32);
+          vc[col * 2 + 1] = _mm512_loadu_ps(bias + col * 32 + 16);
+        } else {
+          vc[col * 2 + 0] = _mm512_setzero_ps();
+          vc[col * 2 + 1] = _mm512_setzero_ps();
+        }
+        Unroll<K>{}([&](auto r) {
+          constexpr int row = kStartRow + r;
+          __m512i a16 = va[row * COLS + col];
+          vc[col * 2 + 0] = _mm512_fmadd_ps(
+              CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(a16, 0)), vb0[row * COLS + col], vc[col * 2 + 0]);
+          vc[col * 2 + 1] = _mm512_fmadd_ps(
+              CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(a16, 1)), vb1[row * COLS + col], vc[col * 2 + 1]);
+        });
+      });
+
+      Unroll<COLS>{}([&](auto col) {
+        fVec x0(vc[col * 2 + 0]);
+        fVec x1(vc[col * 2 + 1]);
+        if constexpr (has_silu) {
+          x0 = fast_silu(x0);
+          x1 = fast_silu(x1);
+        }
+        bVec out_vec = convert_from_float_ext<at::BFloat16>(x0, x1);
+        out_vec.store(C + m * lda + col * 32);
+      });
+    }
+  }
+};
 #endif
 
 // Handles dimension-tail channels (1 <= tail_size < 32) where packed weights are
 // stored row-major as [tail_size, 4] (with K == 3 left zero-padded by 1).
-template <typename scalar_t, int K, bool has_bias, bool has_silu>
+template <typename scalar_t, typename weight_t, int K, bool has_bias, bool has_silu>
 struct tinygemm_tail_kernel {
   static inline void apply(
       const scalar_t* __restrict__ A,
-      const scalar_t* __restrict__ B,
+      const weight_t* __restrict__ B,
       scalar_t* __restrict__ C,
-      const scalar_t* __restrict__ bias,
+      const weight_t* __restrict__ bias,
       const scalar_t* __restrict__ conv_states,
       bool has_initial_state,
       int64_t M,
@@ -247,12 +342,12 @@ struct tinygemm_tail_kernel {
   }
 };
 
-template <typename scalar_t, int K, bool has_bias, bool has_silu>
+template <typename scalar_t, typename weight_t, int K, bool has_bias, bool has_silu>
 inline void dispatch_tinygemm_block(
     const scalar_t* __restrict__ A,
-    const scalar_t* __restrict__ B,
+    const weight_t* __restrict__ B,
     scalar_t* __restrict__ C,
-    const scalar_t* __restrict__ bias,
+    const weight_t* __restrict__ bias,
     const scalar_t* __restrict__ conv_states,
     bool has_initial_state,
     int64_t M,
@@ -261,15 +356,15 @@ inline void dispatch_tinygemm_block(
     bool is_first_token) {
   constexpr int64_t kBlock32 = block_size_n();
   if (nb_size == 2 * kBlock32) {
-    tinygemm_kernel<scalar_t, K, 2 * kBlock32, has_bias, has_silu>::apply(
+    tinygemm_kernel<scalar_t, weight_t, K, 2 * kBlock32, has_bias, has_silu>::apply(
         A, B, C, bias, conv_states, has_initial_state, M, lda, is_first_token);
   } else if (nb_size == kBlock32) {
-    tinygemm_kernel<scalar_t, K, kBlock32, has_bias, has_silu>::apply(
+    tinygemm_kernel<scalar_t, weight_t, K, kBlock32, has_bias, has_silu>::apply(
         A, B, C, bias, conv_states, has_initial_state, M, lda, is_first_token);
   } else if (nb_size > kBlock32) {
-    tinygemm_kernel<scalar_t, K, kBlock32, has_bias, has_silu>::apply(
+    tinygemm_kernel<scalar_t, weight_t, K, kBlock32, has_bias, has_silu>::apply(
         A, B, C, bias, conv_states, has_initial_state, M, lda, is_first_token);
-    tinygemm_tail_kernel<scalar_t, K, has_bias, has_silu>::apply(
+    tinygemm_tail_kernel<scalar_t, weight_t, K, has_bias, has_silu>::apply(
         A + kBlock32,
         B + kBlock32 * 4,
         C + kBlock32,
@@ -281,17 +376,17 @@ inline void dispatch_tinygemm_block(
         lda,
         is_first_token);
   } else {
-    tinygemm_tail_kernel<scalar_t, K, has_bias, has_silu>::apply(
+    tinygemm_tail_kernel<scalar_t, weight_t, K, has_bias, has_silu>::apply(
         A, B, C, bias, conv_states, has_initial_state, M, nb_size, lda, is_first_token);
   }
 }
 
-template <typename scalar_t>
+template <typename scalar_t, typename weight_t>
 void causal_conv1d_fwd_kernel_impl(
     scalar_t* __restrict__ out,
     const scalar_t* __restrict__ input,
-    const scalar_t* __restrict__ weight,
-    const scalar_t* __restrict__ bias,
+    const weight_t* __restrict__ weight,
+    const weight_t* __restrict__ bias,
     scalar_t* __restrict__ conv_states,
     int64_t cs_s0,
     const int32_t* __restrict__ conv_indices,
@@ -326,7 +421,7 @@ void causal_conv1d_fwd_kernel_impl(
         int64_t nb_size = std::min(dim - nb_start, BLOCK_N);
 
         int32_t conv_state_index = has_conv_indices ? conv_indices[bs] : static_cast<int32_t>(bs);
-        if (has_conv_states && conv_state_index == pad_slot_id) {
+        if (has_conv_indices && conv_state_index == pad_slot_id) {
           for (int64_t m = 0; m < mb_size; ++m) {
             copy_stub<scalar_t>(out + bs * seqlen * dim + (mb_start + m) * dim + nb_start, nullptr, nb_size);
           }
@@ -334,12 +429,11 @@ void causal_conv1d_fwd_kernel_impl(
           continue;
         }
 
-        const bool has_initial_states_value =
-            (has_conv_states && has_initial_state != nullptr) ? has_initial_state[bs] : false;
-        const scalar_t* cs_ptr = has_conv_states ? conv_states + conv_state_index * cs_s0 + nb_start : nullptr;
+        const bool has_initial_states_value = has_conv_states && has_initial_state != nullptr && has_initial_state[bs];
+        const scalar_t* cs_ptr = has_initial_states_value ? conv_states + conv_state_index * cs_s0 + nb_start : nullptr;
 
         if (width == 3) {
-          dispatch_tinygemm_block<scalar_t, 3, has_bias, has_silu>(
+          dispatch_tinygemm_block<scalar_t, weight_t, 3, has_bias, has_silu>(
               input + bs * seqlen * dim + mb_start * dim + nb_start,
               weight + nb_start * 4,
               out + bs * seqlen * dim + mb_start * dim + nb_start,
@@ -351,7 +445,7 @@ void causal_conv1d_fwd_kernel_impl(
               dim,
               mb_start == 0);
         } else if (width == 4) {
-          dispatch_tinygemm_block<scalar_t, 4, has_bias, has_silu>(
+          dispatch_tinygemm_block<scalar_t, weight_t, 4, has_bias, has_silu>(
               input + bs * seqlen * dim + mb_start * dim + nb_start,
               weight + nb_start * 4,
               out + bs * seqlen * dim + mb_start * dim + nb_start,
@@ -375,10 +469,10 @@ void causal_conv1d_fwd_kernel_impl(
     at::parallel_for(0, batch, 0, [&](int64_t begin, int64_t end) {
       for (int64_t bs = begin; bs < end; ++bs) {
         int32_t conv_state_index = has_conv_indices ? conv_indices[bs] : static_cast<int32_t>(bs);
-        if (conv_state_index == pad_slot_id) {
+        if (has_conv_indices && conv_state_index == pad_slot_id) {
           continue;
         }
-        const bool has_init = has_initial_state != nullptr ? has_initial_state[bs] : false;
+        const bool has_init = has_initial_state != nullptr && has_initial_state[bs];
         update_conv_state(
             conv_states + conv_state_index * cs_s0, input + bs * seqlen * dim, width, dim, seqlen, has_init);
       }
@@ -386,12 +480,12 @@ void causal_conv1d_fwd_kernel_impl(
   }
 }
 
-template <typename scalar_t>
+template <typename scalar_t, typename weight_t>
 void causal_conv1d_fwd_varlen_kernel_impl(
     scalar_t* __restrict__ out,
     const scalar_t* __restrict__ input,
-    const scalar_t* __restrict__ weight,
-    const scalar_t* __restrict__ bias,
+    const weight_t* __restrict__ weight,
+    const weight_t* __restrict__ bias,
     scalar_t* __restrict__ conv_states,
     int64_t cs_s0,
     const int32_t* __restrict__ query_start_loc,
@@ -428,7 +522,7 @@ void causal_conv1d_fwd_varlen_kernel_impl(
         int64_t nb_size = std::min(dim - nb_start, BLOCK_N);
 
         int32_t conv_state_index = has_conv_indices ? conv_indices[bs] : bs;
-        if (has_conv_states && conv_state_index == pad_slot_id) {
+        if (has_conv_indices && conv_state_index == pad_slot_id) {
           for (int64_t m = 0; m < mb_size; ++m) {
             copy_stub<scalar_t>(out + batch_offset * dim + (mb_start + m) * dim + nb_start, nullptr, nb_size);
           }
@@ -436,12 +530,11 @@ void causal_conv1d_fwd_varlen_kernel_impl(
           continue;
         }
 
-        const bool has_initial_states_value =
-            (has_conv_states && has_initial_state != nullptr) ? has_initial_state[bs] : false;
-        const scalar_t* cs_ptr = has_conv_states ? conv_states + conv_state_index * cs_s0 + nb_start : nullptr;
+        const bool has_initial_states_value = has_conv_states && has_initial_state != nullptr && has_initial_state[bs];
+        const scalar_t* cs_ptr = has_initial_states_value ? conv_states + conv_state_index * cs_s0 + nb_start : nullptr;
 
         if (width == 3) {
-          dispatch_tinygemm_block<scalar_t, 3, has_bias, has_silu>(
+          dispatch_tinygemm_block<scalar_t, weight_t, 3, has_bias, has_silu>(
               input + batch_offset * dim + mb_start * dim + nb_start,
               weight + nb_start * 4,
               out + batch_offset * dim + mb_start * dim + nb_start,
@@ -453,7 +546,7 @@ void causal_conv1d_fwd_varlen_kernel_impl(
               dim,
               mb_start == 0);
         } else if (width == 4) {
-          dispatch_tinygemm_block<scalar_t, 4, has_bias, has_silu>(
+          dispatch_tinygemm_block<scalar_t, weight_t, 4, has_bias, has_silu>(
               input + batch_offset * dim + mb_start * dim + nb_start,
               weight + nb_start * 4,
               out + batch_offset * dim + mb_start * dim + nb_start,
@@ -477,12 +570,12 @@ void causal_conv1d_fwd_varlen_kernel_impl(
     at::parallel_for(0, batch, 0, [&](int64_t begin, int64_t end) {
       for (int64_t bs = begin; bs < end; ++bs) {
         int32_t conv_state_index = has_conv_indices ? conv_indices[bs] : static_cast<int32_t>(bs);
-        if (conv_state_index == pad_slot_id) {
+        if (has_conv_indices && conv_state_index == pad_slot_id) {
           continue;
         }
         int32_t seqlen = query_start_loc[bs + 1] - query_start_loc[bs];
         int32_t batch_offset = query_start_loc[bs];
-        const bool has_init = has_initial_state != nullptr ? has_initial_state[bs] : false;
+        const bool has_init = has_initial_state != nullptr && has_initial_state[bs];
         update_conv_state(
             conv_states + conv_state_index * cs_s0, input + batch_offset * dim, width, dim, seqlen, has_init);
       }
@@ -490,14 +583,14 @@ void causal_conv1d_fwd_varlen_kernel_impl(
   }
 }
 
-template <typename scalar_t>
+template <typename scalar_t, typename weight_t>
 void causal_conv1d_update_kernel_impl(
     scalar_t* __restrict__ out,
     const scalar_t* __restrict__ input,
     scalar_t* __restrict__ conv_states,
     int64_t cs_s0,
-    const scalar_t* __restrict__ weight,
-    const scalar_t* __restrict__ bias,
+    const weight_t* __restrict__ weight,
+    const weight_t* __restrict__ bias,
     const int32_t* __restrict__ conv_indices,
     bool silu_activation,
     int64_t batch,
@@ -519,7 +612,7 @@ void causal_conv1d_update_kernel_impl(
         int64_t nb_size = std::min(dim - nb_start, BLOCK_N);
         int32_t conv_state_index = has_conv_indices ? conv_indices[bs] : static_cast<int32_t>(bs);
 
-        if (conv_state_index == pad_slot_id) {
+        if (has_conv_indices && conv_state_index == pad_slot_id) {
           copy_stub<scalar_t>(out + bs * dim + nb_start, nullptr, nb_size);
           data_index_step(bs, batch, nb, NB);
           continue;
@@ -527,7 +620,7 @@ void causal_conv1d_update_kernel_impl(
 
         const scalar_t* cs_ptr = conv_states + conv_state_index * cs_s0 + nb_start;
         if (width == 3) {
-          dispatch_tinygemm_block<scalar_t, 3, has_bias, has_silu>(
+          dispatch_tinygemm_block<scalar_t, weight_t, 3, has_bias, has_silu>(
               input + bs * dim + nb_start,
               weight + nb_start * 4,
               out + bs * dim + nb_start,
@@ -539,7 +632,7 @@ void causal_conv1d_update_kernel_impl(
               dim,
               true);
         } else if (width == 4) {
-          dispatch_tinygemm_block<scalar_t, 4, has_bias, has_silu>(
+          dispatch_tinygemm_block<scalar_t, weight_t, 4, has_bias, has_silu>(
               input + bs * dim + nb_start,
               weight + nb_start * 4,
               out + bs * dim + nb_start,
@@ -563,7 +656,7 @@ void causal_conv1d_update_kernel_impl(
   at::parallel_for(0, batch, 0, [&](int64_t begin, int64_t end) {
     for (int64_t bs = begin; bs < end; ++bs) {
       int32_t conv_state_index = has_conv_indices ? conv_indices[bs] : static_cast<int32_t>(bs);
-      if (conv_state_index == pad_slot_id) {
+      if (has_conv_indices && conv_state_index == pad_slot_id) {
         continue;
       }
       scalar_t* cs_ptr = conv_states + conv_state_index * cs_s0;
@@ -617,14 +710,14 @@ void causal_conv1d_generic_fwd_kernel_impl(
         const int64_t d1 = std::min(dim, d0 + kBlockD);
 
         if (seqlen > 0) {
-          if (has_conv_states && slot == pad_slot_id) {
+          if (has_conv_indices && slot == pad_slot_id) {
             for (int64_t t = 0; t < seqlen; ++t) {
               std::memset(out + (start + t) * dim + d0, 0, (d1 - d0) * sizeof(scalar_t));
             }
           } else {
-            const bool use_prefix = has_conv_states
-                ? (has_initial_state != nullptr ? has_initial_state[bs] : default_has_initial_state)
-                : false;
+            const bool use_prefix =
+                has_conv_states ? (has_initial_state != nullptr ? has_initial_state[bs] : default_has_initial_state)
+                                : false;
             const scalar_t* __restrict__ cs_ptr = has_conv_states ? conv_states + slot * cs_s0 : nullptr;
 
             for (int64_t t = 0; t < seqlen; ++t) {
@@ -679,7 +772,7 @@ void causal_conv1d_generic_fwd_kernel_impl(
     at::parallel_for(0, batch, 0, [&](int64_t begin, int64_t end) {
       for (int64_t bs = begin; bs < end; ++bs) {
         const int32_t slot = has_conv_indices ? conv_indices[bs] : static_cast<int32_t>(bs);
-        if (slot == pad_slot_id) {
+        if (has_conv_indices && slot == pad_slot_id) {
           continue;
         }
         const int64_t start = query_start_loc != nullptr ? query_start_loc[bs] : bs * fixed_seqlen;
@@ -704,6 +797,22 @@ at::Tensor unpack_weight_to_fp32_t(const at::Tensor& weight, int64_t dim, int64_
 
   at::Tensor w_t = at::empty({width, dim}, weight.options().dtype(at::kFloat));
   float* dst = w_t.data_ptr<float>();
+  if (weight.scalar_type() == at::kFloat) {
+    const float* src = weight.data_ptr<float>();
+    for (int64_t nb = 0; nb < full_nb; ++nb) {
+      for (int64_t k = 0; k < width; ++k) {
+        const int64_t kp = k + k_offset;
+        std::memcpy(dst + k * dim + nb * BLOCK_N, src + nb * 4 * BLOCK_N + kp * BLOCK_N, BLOCK_N * sizeof(float));
+      }
+    }
+    for (int64_t d = dim_aligned; d < dim; ++d) {
+      for (int64_t k = 0; k < width; ++k) {
+        dst[k * dim + d] = src[d * 4 + k + k_offset];
+      }
+    }
+    return w_t;
+  }
+
   AT_DISPATCH_REDUCED_FLOATING_TYPES(weight.scalar_type(), "unpack_weight_to_fp32_t", [&] {
     const scalar_t* src = weight.data_ptr<scalar_t>();
     for (int64_t nb = 0; nb < full_nb; ++nb) {
@@ -724,6 +833,32 @@ at::Tensor unpack_weight_to_fp32_t(const at::Tensor& weight, int64_t dim, int64_
     }
   });
   return w_t;
+}
+
+inline void
+validate_conv_state_indices(const int32_t* conv_indices, int64_t batch, int64_t num_cache_lines, int64_t pad_slot_id) {
+  if (conv_indices == nullptr) {
+    TORCH_CHECK(
+        batch <= num_cache_lines,
+        "conv state index out of range: batch=",
+        batch,
+        " > num_cache_lines=",
+        num_cache_lines);
+    return;
+  }
+  for (int64_t bs = 0; bs < batch; ++bs) {
+    int32_t idx = conv_indices[bs];
+    if (idx == pad_slot_id) {
+      continue;
+    }
+    TORCH_CHECK(
+        idx >= 0 && idx < num_cache_lines,
+        "conv state index out of range: ",
+        idx,
+        " not in [0, ",
+        num_cache_lines,
+        ")");
+  }
 }
 
 // Adapter for conv_states that preserves zero-copy in-place execution when
@@ -761,19 +896,21 @@ struct ConvStateAdapter {
     }
 
     const int64_t state_len = width - 1;
-    work = at::empty_strided(
-        {batch, dim, state_len}, {state_len * dim, 1, dim}, cs.options().dtype(target_dtype));
-    local_indices = at::empty({batch}, cs.options().dtype(at::kInt));
-    int32_t* loc_ptr = local_indices.data_ptr<int32_t>();
+    work = at::empty_strided({batch, dim, state_len}, {state_len * dim, 1, dim}, cs.options().dtype(target_dtype));
+    if (indices_ptr != nullptr) {
+      local_indices = at::empty({batch}, cs.options().dtype(at::kInt));
+    }
+    int32_t* loc_ptr = indices_ptr != nullptr ? local_indices.data_ptr<int32_t>() : nullptr;
 
     for (int64_t b = 0; b < batch; ++b) {
       const int32_t slot = indices_ptr != nullptr ? indices_ptr[b] : static_cast<int32_t>(b);
-      if (slot == pad_slot_id) {
+      if (indices_ptr != nullptr && slot == pad_slot_id) {
         loc_ptr[b] = static_cast<int32_t>(pad_slot_id);
         continue;
       }
-      TORCH_CHECK(slot >= 0 && slot < cs.size(0), "conv_state_indices out of bounds: ", slot);
-      loc_ptr[b] = static_cast<int32_t>(b);
+      if (loc_ptr != nullptr) {
+        loc_ptr[b] = static_cast<int32_t>(b);
+      }
       const bool need_init = always_load_init || (has_init_ptr != nullptr && has_init_ptr[b]);
       if (need_init) {
         work[b].copy_(cs[slot]);
@@ -787,7 +924,7 @@ struct ConvStateAdapter {
     }
     for (int64_t b = 0; b < batch; ++b) {
       const int32_t slot = orig_indices_ptr != nullptr ? orig_indices_ptr[b] : static_cast<int32_t>(b);
-      if (slot == pad_slot_id) {
+      if (orig_indices_ptr != nullptr && slot == pad_slot_id) {
         continue;
       }
       orig[slot].copy_(work[b]);
@@ -795,6 +932,9 @@ struct ConvStateAdapter {
   }
 
   const int32_t* active_indices_ptr() const {
+    if (orig_indices_ptr == nullptr) {
+      return nullptr;
+    }
     return in_place ? orig_indices_ptr : local_indices.data_ptr<int32_t>();
   }
 
@@ -806,7 +946,9 @@ struct ConvStateAdapter {
 }  // anonymous namespace
 
 // Pack weight from [dim, width] (width == 3 or 4) to [dim, 4]:
-// - Full 32-channel blocks [0 .. full_nb-1] packed in VNNI [full_nb, 2, 32, 2]
+// - Full 32-channel blocks [0 .. full_nb-1] packed as:
+//   - [full_nb, 2, 32, 2] (VNNI2) for BF16/FP16
+//   - [full_nb, 4, 32] for FP32
 //   (width 3 is left zero-padded to width 4).
 // - Tail channels [full_nb * 32 .. dim - 1] stored row-major as [tail, 4].
 at::Tensor causal_conv1d_weight_pack(const at::Tensor& weight) {
@@ -818,12 +960,34 @@ at::Tensor causal_conv1d_weight_pack(const at::Tensor& weight) {
   TORCH_CHECK(width == 3 || width == 4, "causal_conv1d_weight_pack: support only width of 3 or 4, got ", width);
 
   at::Tensor padded_weight = (width == 3) ? at::constant_pad_nd(weight, {1, 0}).contiguous() : weight;
+  constexpr int64_t K4 = 4;
   constexpr int64_t K2 = 2;
   const int64_t full_nb = dim / BLOCK_N;
   const int64_t dim_aligned = full_nb * BLOCK_N;
   const int64_t tail = dim - dim_aligned;
 
-  auto packed_weight = at::empty({dim, 4}, padded_weight.options());
+  auto packed_weight = at::empty({dim, K4}, padded_weight.options());
+  if (padded_weight.scalar_type() == at::kFloat) {
+    if (full_nb > 0) {
+      const float* w_data = padded_weight.data_ptr<float>();
+      float* packed_data = packed_weight.data_ptr<float>();
+      at::parallel_for(0, full_nb * K4 * BLOCK_N, 0, [&](int64_t begin, int64_t end) {
+        int64_t nb{0}, k{0}, n{0};
+        data_index_init(begin, nb, full_nb, k, K4, n, BLOCK_N);
+        for (int64_t i = begin; i < end; ++i) {
+          packed_data[i] = w_data[(nb * BLOCK_N + n) * K4 + k];
+          data_index_step(nb, full_nb, k, K4, n, BLOCK_N);
+        }
+      });
+    }
+    if (tail > 0) {
+      const float* w_tail = padded_weight.data_ptr<float>() + dim_aligned * K4;
+      float* packed_tail = packed_weight.data_ptr<float>() + dim_aligned * K4;
+      std::memcpy(packed_tail, w_tail, tail * K4 * sizeof(float));
+    }
+    return packed_weight;
+  }
+
   AT_DISPATCH_REDUCED_FLOATING_TYPES(padded_weight.scalar_type(), "causal_conv1d_weight_pack", [&] {
     if (full_nb > 0) {
       // cast to float32 as vnni size is 2
@@ -841,9 +1005,9 @@ at::Tensor causal_conv1d_weight_pack(const at::Tensor& weight) {
       });
     }
     if (tail > 0) {
-      const scalar_t* w_tail = padded_weight.data_ptr<scalar_t>() + dim_aligned * 4;
-      scalar_t* packed_tail = packed_weight.data_ptr<scalar_t>() + dim_aligned * 4;
-      std::memcpy(packed_tail, w_tail, tail * 4 * sizeof(scalar_t));
+      const scalar_t* w_tail = padded_weight.data_ptr<scalar_t>() + dim_aligned * K4;
+      scalar_t* packed_tail = packed_weight.data_ptr<scalar_t>() + dim_aligned * K4;
+      std::memcpy(packed_tail, w_tail, tail * K4 * sizeof(scalar_t));
     }
   });
   return packed_weight;
@@ -945,13 +1109,19 @@ at::Tensor causal_conv1d_fwd_cpu(
   const int64_t width = (is_vnni && conv_states.has_value()) ? (conv_states.value().size(2) + 1) : weight.size(-1);
   TORCH_CHECK(width >= 2, "causal_conv1d_fwd_cpu: expect width >= 2, got ", width);
   CHECK_EQ(weight.size(0), dim);
+  if (is_vnni) {
+    CHECK_EQ(weight.size(-1), 4);
+  }
 
   const auto scalar_type = x.scalar_type();
   TORCH_CHECK(
       scalar_type == at::kBFloat16 || scalar_type == at::kHalf || scalar_type == at::kFloat,
       "causal_conv1d_fwd_cpu: supports bfloat16, float16, and float32");
-  CHECK_EQ(weight.scalar_type(), scalar_type);
-  CHECK_OPTIONAL_SHAPE_DTYPE(bias, dim, scalar_type);
+  const auto weight_type = weight.scalar_type();
+  TORCH_CHECK(
+      weight_type == scalar_type || weight_type == at::kFloat,
+      "causal_conv1d_fwd_cpu: expect weight dtype to match x or be float32");
+  CHECK_OPTIONAL_SHAPE_DTYPE(bias, dim, weight_type);
   CHECK_OPTIONAL_SHAPE_DTYPE(query_start_loc, batch + 1, at::kInt);
   CHECK_OPTIONAL_MIN_SHAPE_DTYPE(conv_state_indices, batch, at::kInt);
   CHECK_OPTIONAL_MIN_SHAPE_DTYPE(has_initial_state, batch, at::kBool);
@@ -962,6 +1132,7 @@ at::Tensor causal_conv1d_fwd_cpu(
     CHECK_EQ(cs.dim(), 3);
     CHECK_EQ(cs.size(1), dim);
     CHECK_EQ(cs.size(2), width - 1);
+    validate_conv_state_indices(conditional_data_ptr<int32_t>(conv_state_indices), batch, cs.size(0), pad_slot_id);
   }
 
   at::Tensor out = at::empty_like(x);
@@ -997,42 +1168,51 @@ at::Tensor causal_conv1d_fwd_cpu(
     constexpr int64_t BLOCK_M = block_size_m();
     int64_t num_seq_blocks = get_block_count<BLOCK_M>(query_start_loc, batch, seqlen);
 
-    if (is_var_seqlen) {
-      at::Tensor block_indices = get_block_indices<BLOCK_M>(query_start_loc, num_seq_blocks);
-      causal_conv1d_fwd_varlen_kernel_impl<at::BFloat16>(
-          out.data_ptr<at::BFloat16>(),
-          x.data_ptr<at::BFloat16>(),
-          packed_w.data_ptr<at::BFloat16>(),
-          conditional_data_ptr<at::BFloat16>(bias),
-          conv_states.has_value() ? cs_adapter.work.data_ptr<at::BFloat16>() : nullptr,
-          cs_s0,
-          conditional_data_ptr<int32_t>(query_start_loc),
-          active_cs_indices,
-          conditional_data_ptr<bool>(has_initial_state),
-          block_indices.data_ptr<int32_t>(),
-          silu_activation,
-          batch,
-          dim,
-          width,
-          num_seq_blocks,
-          pad_slot_id);
+    auto launch_fast = [&](auto weight_tag) {
+      using weight_t = decltype(weight_tag);
+      if (is_var_seqlen) {
+        at::Tensor block_indices = get_block_indices<BLOCK_M>(query_start_loc, num_seq_blocks);
+        causal_conv1d_fwd_varlen_kernel_impl<at::BFloat16, weight_t>(
+            out.data_ptr<at::BFloat16>(),
+            x.data_ptr<at::BFloat16>(),
+            packed_w.data_ptr<weight_t>(),
+            conditional_data_ptr<weight_t>(bias),
+            conv_states.has_value() ? cs_adapter.work.data_ptr<at::BFloat16>() : nullptr,
+            cs_s0,
+            conditional_data_ptr<int32_t>(query_start_loc),
+            active_cs_indices,
+            conditional_data_ptr<bool>(has_initial_state),
+            block_indices.data_ptr<int32_t>(),
+            silu_activation,
+            batch,
+            dim,
+            width,
+            num_seq_blocks,
+            pad_slot_id);
+      } else {
+        causal_conv1d_fwd_kernel_impl<at::BFloat16, weight_t>(
+            out.data_ptr<at::BFloat16>(),
+            x.data_ptr<at::BFloat16>(),
+            packed_w.data_ptr<weight_t>(),
+            conditional_data_ptr<weight_t>(bias),
+            conv_states.has_value() ? cs_adapter.work.data_ptr<at::BFloat16>() : nullptr,
+            cs_s0,
+            active_cs_indices,
+            conditional_data_ptr<bool>(has_initial_state),
+            silu_activation,
+            batch,
+            dim,
+            seqlen,
+            width,
+            num_seq_blocks,
+            pad_slot_id);
+      }
+    };
+
+    if (weight_type == at::kFloat) {
+      launch_fast(float{});
     } else {
-      causal_conv1d_fwd_kernel_impl<at::BFloat16>(
-          out.data_ptr<at::BFloat16>(),
-          x.data_ptr<at::BFloat16>(),
-          packed_w.data_ptr<at::BFloat16>(),
-          conditional_data_ptr<at::BFloat16>(bias),
-          conv_states.has_value() ? cs_adapter.work.data_ptr<at::BFloat16>() : nullptr,
-          cs_s0,
-          active_cs_indices,
-          conditional_data_ptr<bool>(has_initial_state),
-          silu_activation,
-          batch,
-          dim,
-          seqlen,
-          width,
-          num_seq_blocks,
-          pad_slot_id);
+      launch_fast(at::BFloat16{});
     }
   } else {
     at::Tensor w_t = unpack_weight_to_fp32_t(weight, dim, width, is_vnni);
@@ -1077,13 +1257,13 @@ at::Tensor causal_conv1d_fwd_cpu(
 //   cache_seqlens: (batch,), dtype int32.
 //   conv_state_indices: (batch,), dtype int32
 //   pad_slot_id: int
-template <typename scalar_t>
+template <typename scalar_t, typename weight_t>
 void causal_conv1d_update_verify_kernel_impl(
     scalar_t* __restrict__ out,
     const scalar_t* __restrict__ input,
     scalar_t* __restrict__ conv_states,
-    const scalar_t* __restrict__ weight,
-    const scalar_t* __restrict__ bias,
+    const weight_t* __restrict__ weight,
+    const weight_t* __restrict__ bias,
     const int32_t* __restrict__ conv_indices,
     scalar_t* __restrict__ intermediate_conv_window,
     const int32_t* __restrict__ intermediate_indices,
@@ -1152,7 +1332,7 @@ void causal_conv1d_update_verify_kernel_impl(
       int32_t cs_idx = conv_indices != nullptr ? conv_indices[bs] : static_cast<int32_t>(bs);
       const int64_t d_start = nb * BLOCK_N;
       const int64_t d_end = std::min(dim, d_start + BLOCK_N);
-      if (cs_idx == pad_slot_id) {
+      if (conv_indices != nullptr && cs_idx == pad_slot_id) {
         for (int64_t d = d_start; d < d_end; ++d) {
           for (int64_t t = 0; t < seqlen; ++t) {
             out[bs * o_s0 + d * o_s1 + t * o_s2] = static_cast<scalar_t>(0.0f);
@@ -1175,9 +1355,13 @@ void causal_conv1d_update_verify_kernel_impl(
               const int64_t n_local = d - d_start;
               for (int64_t k = 0; k < width; ++k) {
                 int64_t kp = k + k_offset;
-                int64_t k2 = kp >> 1;
-                int64_t krem = kp & 1;
-                w_local[k] = static_cast<float>(weight[nb * 2 * BLOCK_N * 2 + k2 * BLOCK_N * 2 + n_local * 2 + krem]);
+                if constexpr (std::is_same_v<weight_t, float>) {
+                  w_local[k] = weight[nb * 4 * BLOCK_N + kp * BLOCK_N + n_local];
+                } else {
+                  int64_t k2 = kp >> 1;
+                  int64_t krem = kp & 1;
+                  w_local[k] = static_cast<float>(weight[nb * 2 * BLOCK_N * 2 + k2 * BLOCK_N * 2 + n_local * 2 + krem]);
+                }
               }
             } else {
               for (int64_t k = 0; k < width; ++k) {
@@ -1281,14 +1465,20 @@ at::Tensor causal_conv1d_update_cpu(
   int64_t width = is_vnni ? (conv_states.size(2) + 1) : weight.size(-1);
   TORCH_CHECK(width >= 2, "causal_conv1d_update_cpu: expect width >= 2, got ", width);
   CHECK_EQ(weight.size(0), dim);
+  if (is_vnni) {
+    CHECK_EQ(weight.size(-1), 4);
+  }
   CHECK_EQ(conv_states.size(2), width - 1);
 
   const auto scalar_type = x.scalar_type();
   TORCH_CHECK(
       scalar_type == at::kBFloat16 || scalar_type == at::kHalf || scalar_type == at::kFloat,
       "causal_conv1d_update_cpu: supports bfloat16, float16, and float32");
-  CHECK_EQ(weight.scalar_type(), scalar_type);
-  CHECK_OPTIONAL_SHAPE_DTYPE(bias, dim, scalar_type);
+  const auto weight_type = weight.scalar_type();
+  TORCH_CHECK(
+      weight_type == scalar_type || weight_type == at::kFloat,
+      "causal_conv1d_update_cpu: expect weight dtype to match x or be float32");
+  CHECK_OPTIONAL_SHAPE_DTYPE(bias, dim, weight_type);
   if (conv_state_indices.has_value()) {
     const auto& cs_idx = *conv_state_indices;
     CHECK_CPU(cs_idx);
@@ -1297,6 +1487,8 @@ at::Tensor causal_conv1d_update_cpu(
     CHECK_GE(cs_idx.size(0), batch);
     CHECK_EQ(cs_idx.scalar_type(), at::kInt);
   }
+  validate_conv_state_indices(
+      conditional_data_ptr<int32_t>(conv_state_indices), batch, conv_states.size(0), pad_slot_id);
 
   const bool is_verify_or_3d = x.dim() == 3 || intermediate_conv_window.has_value() || retrieve_next_token.has_value();
 
@@ -1326,19 +1518,35 @@ at::Tensor causal_conv1d_update_cpu(
 
     if (use_vnni_fast_path) {
       auto packed_w = is_vnni ? weight : causal_conv1d_weight_pack(weight);
-      causal_conv1d_update_kernel_impl<at::BFloat16>(
-          out.data_ptr<at::BFloat16>(),
-          x.data_ptr<at::BFloat16>(),
-          cs_adapter.work.data_ptr<at::BFloat16>(),
-          cs_adapter.stride0(),
-          packed_w.data_ptr<at::BFloat16>(),
-          conditional_data_ptr<at::BFloat16>(bias),
-          cs_adapter.active_indices_ptr(),
-          silu_activation,
-          batch,
-          dim,
-          width,
-          pad_slot_id);
+      if (weight_type == at::kFloat) {
+        causal_conv1d_update_kernel_impl<at::BFloat16, float>(
+            out.data_ptr<at::BFloat16>(),
+            x.data_ptr<at::BFloat16>(),
+            cs_adapter.work.data_ptr<at::BFloat16>(),
+            cs_adapter.stride0(),
+            packed_w.data_ptr<float>(),
+            conditional_data_ptr<float>(bias),
+            cs_adapter.active_indices_ptr(),
+            silu_activation,
+            batch,
+            dim,
+            width,
+            pad_slot_id);
+      } else {
+        causal_conv1d_update_kernel_impl<at::BFloat16, at::BFloat16>(
+            out.data_ptr<at::BFloat16>(),
+            x.data_ptr<at::BFloat16>(),
+            cs_adapter.work.data_ptr<at::BFloat16>(),
+            cs_adapter.stride0(),
+            packed_w.data_ptr<at::BFloat16>(),
+            conditional_data_ptr<at::BFloat16>(bias),
+            cs_adapter.active_indices_ptr(),
+            silu_activation,
+            batch,
+            dim,
+            width,
+            pad_slot_id);
+      }
     } else {
       at::Tensor w_t = unpack_weight_to_fp32_t(weight, dim, width, is_vnni);
       at::Tensor bias_f;
@@ -1431,13 +1639,15 @@ at::Tensor causal_conv1d_update_cpu(
   const int64_t rnt_s0 = retrieve_next_token.has_value() ? retrieve_next_token->stride(0) : 0;
   const int64_t rns_s0 = retrieve_next_sibling.has_value() ? retrieve_next_sibling->stride(0) : 0;
 
-  AT_DISPATCH_REDUCED_FLOATING_TYPES_AND(at::kFloat, scalar_type, "causal_conv1d_update_verify_kernel_impl", [&] {
-    causal_conv1d_update_verify_kernel_impl<scalar_t>(
+  auto launch_verify = [&](auto scalar_tag, auto weight_tag) {
+    using scalar_t = decltype(scalar_tag);
+    using weight_t = decltype(weight_tag);
+    causal_conv1d_update_verify_kernel_impl<scalar_t, weight_t>(
         out.data_ptr<scalar_t>(),
         x.data_ptr<scalar_t>(),
         cs_work.data_ptr<scalar_t>(),
-        weight.data_ptr<scalar_t>(),
-        conditional_data_ptr<scalar_t>(bias),
+        weight.data_ptr<weight_t>(),
+        conditional_data_ptr<weight_t>(bias),
         conditional_data_ptr<int32_t>(conv_state_indices),
         intermediate_conv_window.has_value() ? intermediate_conv_window->data_ptr<scalar_t>() : nullptr,
         conditional_data_ptr<int32_t>(intermediate_state_indices),
@@ -1467,7 +1677,13 @@ at::Tensor causal_conv1d_update_cpu(
         iw_s3,
         rnt_s0,
         rns_s0);
-  });
+  };
+
+  if (scalar_type == at::kFloat) {
+    launch_verify(float{}, float{});
+  } else {
+    CPU_DISPATCH_REDUCED_FLOATING_TYPES_EXT(scalar_type, weight_type, [&] { launch_verify(scalar_t{}, param_t{}); });
+  }
   if (!same_cs_dtype) {
     conv_states.copy_(cs_work);
   }
