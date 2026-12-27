@@ -50,6 +50,11 @@ def _validate_global_scales(scales: torch.Tensor) -> None:
 
 
 class XPUCompressedTensorsW4A16Fp4(CompressedTensorsW4A16Fp4):
+    @classmethod
+    def get_min_capability(cls) -> int:
+        # TODO: torch.xpu.get_device_capability
+        return 20
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         scales = layer.weight_global_scale.data
         _validate_global_scales(scales)
@@ -77,6 +82,11 @@ class XPUCompressedTensorsW4A16Fp4(CompressedTensorsW4A16Fp4):
 
 
 class XPUCompressedTensorsW4A16Nvfp4MoE(CompressedTensorsW4A16Nvfp4MoE):
+    @classmethod
+    def get_min_capability(cls) -> int:
+        # TODO: torch.xpu.get_device_capability
+        return 20
+
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ) -> None:

@@ -10,6 +10,9 @@ from sglang.srt.hardware_backend.xpu.quantization.nvfp4 import (
 )
 from sglang.srt.layers.moe import MoeRunnerConfig
 from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
+from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
+    CompressedTensorsConfig,
+)
 from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -112,6 +115,55 @@ class TestNVFP4WeightOnlyXPU(CustomTestCase):
             atol=2e-3,
         )
         self.assertEqual(layer.w13_weight_packed.dtype, torch.uint8)
+
+    def test_compressed_tensors_dispatches_nvfp4_schemes_on_xpu(self):
+        """Both W4A16 and W4A4 NVFP4 checkpoints resolve to XPU weight-only schemes."""
+        nvfp4_weights = {
+            "num_bits": 4,
+            "type": "float",
+            "symmetric": True,
+            "strategy": "tensor_group",
+            "group_size": 16,
+            "dynamic": False,
+        }
+
+        class FusedMoE(torch.nn.Module):
+            pass
+
+        for input_activations, expect_input_scale in (
+            (None, False),
+            (dict(nvfp4_weights, dynamic=True), True),
+        ):
+            with self.subTest(has_input_global_scale=expect_input_scale):
+                quant_config = CompressedTensorsConfig.from_config(
+                    {
+                        "quant_method": "compressed-tensors",
+                        "format": "nvfp4-pack-quantized",
+                        "config_groups": {
+                            "group_0": {
+                                "targets": ["Linear"],
+                                "weights": nvfp4_weights,
+                                "input_activations": input_activations,
+                            }
+                        },
+                        "ignore": ["lm_head"],
+                    }
+                )
+                linear_scheme = quant_config.get_linear_scheme(
+                    torch.nn.Linear(16, 16),
+                    layer_name="model.layers.0.self_attn.q_proj",
+                )
+                self.assertIs(type(linear_scheme), XPUCompressedTensorsW4A16Fp4)
+                self.assertEqual(
+                    linear_scheme.has_input_global_scale, expect_input_scale
+                )
+
+                moe_scheme = quant_config.get_moe_scheme(
+                    FusedMoE(),
+                    layer_name="model.layers.0.block_sparse_moe.experts",
+                )
+                self.assertIs(type(moe_scheme), XPUCompressedTensorsW4A16Nvfp4MoE)
+                self.assertEqual(moe_scheme.has_input_global_scale, expect_input_scale)
 
 
 if __name__ == "__main__":
