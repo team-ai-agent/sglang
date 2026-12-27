@@ -66,7 +66,8 @@ class DeviceType(str, Enum):
     NPU = "npu"  # Ascend NPU (torch_npu / sgl_kernel_npu)
     CPU = "cpu"
     MLU = "mlu"
-    # TODO(RFC #29630): XPU / ... as backends land.
+    XPU = "xpu"
+    # TODO(RFC #29630): additional backends as they land.
 
 
 class PlatformInfo(msgspec.Struct, frozen=True):
@@ -98,6 +99,10 @@ class PlatformInfo(msgspec.Struct, frozen=True):
     @property
     def is_musa(self) -> bool:
         return self.device_type == "musa"
+
+    @property
+    def is_xpu(self) -> bool:
+        return self.device_type == "xpu"
 
     @classmethod
     def detect(cls, *, use_cache: bool = True) -> PlatformInfo:
@@ -139,6 +144,9 @@ class PlatformInfo(msgspec.Struct, frozen=True):
                     cuda_arch_major=major,
                     cuda_arch_minor=minor,
                 )
+            xpu = getattr(torch, "xpu", None)
+            if xpu is not None and xpu.is_available():
+                return cls(device_type="xpu")
         except Exception:
             pass
         return cls()
@@ -160,7 +168,7 @@ class CapabilityRequirement(msgspec.Struct, frozen=True):
     (``min_cuda_arch`` / ``max_cuda_arch`` apply only when ``device == CUDA``).
 
     The device-only cases are so common that they are exposed as class constants
-    (``CapabilityRequirement.CUDA`` / ``.HIP`` / ``.MUSA`` / ``.NPU`` / ``.CPU``);
+    (``CapabilityRequirement.CUDA`` / ``.HIP`` / ``.MUSA`` / ``.NPU`` / ``.CPU`` / ``.XPU``);
     use :meth:`cuda` for an
     arch-bounded CUDA requirement (e.g. ``CapabilityRequirement.cuda(
     min_sm=(10, 0))`` for SM100+).
@@ -178,6 +186,7 @@ class CapabilityRequirement(msgspec.Struct, frozen=True):
     NPU: ClassVar[CapabilityRequirement]
     MLU: ClassVar[CapabilityRequirement]
     CPU: ClassVar[CapabilityRequirement]
+    XPU: ClassVar[CapabilityRequirement]
 
     @classmethod
     def cuda(
@@ -206,9 +215,11 @@ CapabilityRequirement.MUSA = CapabilityRequirement(device=DeviceType.MUSA)
 CapabilityRequirement.NPU = CapabilityRequirement(device=DeviceType.NPU)
 CapabilityRequirement.MLU = CapabilityRequirement(device=DeviceType.MLU)
 CapabilityRequirement.CPU = CapabilityRequirement(device=DeviceType.CPU)
+CapabilityRequirement.XPU = CapabilityRequirement(device=DeviceType.XPU)
 
 CUDA_ONLY: FrozenSet[CapabilityRequirement] = frozenset({CapabilityRequirement.CUDA})
 HIP_ONLY: FrozenSet[CapabilityRequirement] = frozenset({CapabilityRequirement.HIP})
+XPU_ONLY: FrozenSet[CapabilityRequirement] = frozenset({CapabilityRequirement.XPU})
 CUDA_OR_HIP = CUDA_ONLY | HIP_ONLY
 
 # Keep exact SMs, bounded families and open-ended minimums distinct.

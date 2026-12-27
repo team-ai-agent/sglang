@@ -79,32 +79,33 @@ def _nemotron_h_overrides(server_args: Any, hf_config: Any) -> dict:
     if has_w4a16_moe_layers:
         if cfg.moe_a2a_backend != "none":
             raise ValueError("W4A16_NVFP4 MoE layers require --moe-a2a-backend=none.")
-        # CuTe DSL supports BF16 activations with NVFP4 weights when opted in.
-        use_cutedsl_w4a16 = (
-            cfg.moe_runner_backend == "flashinfer_cutedsl"
-            and get_platform().is_sm100
-            and envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get()
-        )
-        use_lora_w4a16 = cfg.moe_runner_backend == "lora_marlin" or (
-            cfg.moe_runner_backend == "lora_cutedsl" and get_platform().is_sm100
-        )
-        if (
-            cfg.moe_runner_backend not in ("auto", "marlin")
-            and not use_cutedsl_w4a16
-            and not use_lora_w4a16
-        ):
-            raise ValueError(
-                "W4A16_NVFP4 MoE layers require --moe-runner-backend=marlin, "
-                "lora_marlin, lora_cutedsl (on SM100-family GPUs), or "
-                "flashinfer_cutedsl on SM100-family GPUs with "
-                "SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16=1."
+        if get_platform().is_cuda:
+            # CuTe DSL supports BF16 activations with NVFP4 weights when opted in.
+            use_cutedsl_w4a16 = (
+                cfg.moe_runner_backend == "flashinfer_cutedsl"
+                and get_platform().is_sm100
+                and envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get()
             )
-        if cfg.moe_runner_backend == "auto":
-            overrides["moe_runner_backend"] = "marlin"
-            logger.info(
-                "Use marlin as MoE runner backend for "
-                f"{model_arch} with W4A16_NVFP4 MoE layers"
+            use_lora_w4a16 = cfg.moe_runner_backend == "lora_marlin" or (
+                cfg.moe_runner_backend == "lora_cutedsl" and get_platform().is_sm100
             )
+            if (
+                cfg.moe_runner_backend not in ("auto", "marlin")
+                and not use_cutedsl_w4a16
+                and not use_lora_w4a16
+            ):
+                raise ValueError(
+                    "W4A16_NVFP4 MoE layers require --moe-runner-backend=marlin, "
+                    "lora_marlin, lora_cutedsl (on SM100-family GPUs), or "
+                    "flashinfer_cutedsl on SM100-family GPUs with "
+                    "SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16=1."
+                )
+            if cfg.moe_runner_backend == "auto":
+                overrides["moe_runner_backend"] = "marlin"
+                logger.info(
+                    "Use marlin as MoE runner backend for "
+                    f"{model_arch} with W4A16_NVFP4 MoE layers"
+                )
     elif (
         uses_expert_remap
         and cfg.moe_runner_backend == "auto"

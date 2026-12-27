@@ -75,7 +75,12 @@ from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
 from sglang.srt.utils.common import round_up
 from sglang.srt.utils.custom_op import register_custom_op
-from sglang.srt.utils.device import get_cuda_version, get_device_capability, is_cuda
+from sglang.srt.utils.device import (
+    get_cuda_version,
+    get_device_capability,
+    is_cuda,
+    is_xpu,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
@@ -1213,8 +1218,21 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
             if quant_algo == "MXFP8":
                 return Fp8LinearMethod(self.mxfp8_linear_config)
             if quant_algo == "NVFP4":
+                if is_xpu():
+                    # Match the CUDA pre-Blackwell Marlin weight-only contract.
+                    from sglang.srt.hardware_backend.xpu.quantization.modelopt import (
+                        XPUModelOptNvFp4A16LinearMethod,
+                    )
+
+                    return XPUModelOptNvFp4A16LinearMethod(self.nvfp4_config)
                 return ModelOptFp4LinearMethod(self.nvfp4_config)
             if quant_algo == "W4A16_NVFP4":
+                if is_xpu():
+                    from sglang.srt.hardware_backend.xpu.quantization.modelopt import (
+                        XPUModelOptNvFp4A16LinearMethod,
+                    )
+
+                    return XPUModelOptNvFp4A16LinearMethod(self.nvfp4a16_config)
                 return ModelOptNvFp4A16LinearMethod(self.nvfp4a16_config)
             if quant_algo in ("Q8_0", "IQ2_XXS"):
                 from sglang.srt.layers.quantization.modelopt_ggml import (
@@ -1254,6 +1272,12 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
             if quant_algo == "NVFP4":
                 return ModelOptNvFp4FusedMoEMethod(self.nvfp4_config)
             if quant_algo == "W4A16_NVFP4":
+                if is_xpu():
+                    from sglang.srt.hardware_backend.xpu.quantization.modelopt import (
+                        XPUModelOptNvFp4MoEMethod,
+                    )
+
+                    return XPUModelOptNvFp4MoEMethod(self.nvfp4a16_config)
                 return ModelOptNvFp4FusedMoEMethod(self.nvfp4a16_config)
             if quant_algo == "Q8_0":
                 raise ValueError("ModelOpt Q8_0 experts are not supported")
@@ -1932,6 +1956,19 @@ class ModelOptFp4Config(ModelOptQuantConfig):
             and (".self_attn." in prefix or ".linear_attn." in prefix)
         ):
             return Fp8LinearMethod(self.excluded_linear_fp8_config)
+
+        if is_xpu():
+            from sglang.srt.hardware_backend.xpu.quantization.modelopt import (
+                XPUModelOptNvFp4A16LinearMethod,
+                XPUModelOptNvFp4MoEMethod,
+            )
+
+            return self._get_quant_method(
+                layer,
+                prefix,
+                Linear=XPUModelOptNvFp4A16LinearMethod,
+                Moe=XPUModelOptNvFp4MoEMethod,
+            )
 
         return self._get_quant_method(
             layer,

@@ -12,6 +12,13 @@ from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 if TYPE_CHECKING:
     import torch
 
+register_op(
+    "quantization.dequantize_nvfp4",
+    KernelBackend.TRITON,
+    spec.XPU_ONLY,
+    module="nvfp4_xpu",
+)
+
 register_op("quantization.groupwise_int8_dequant", KernelBackend.TRITON, spec.CUDA_ONLY)
 
 
