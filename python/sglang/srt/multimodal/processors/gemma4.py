@@ -17,7 +17,7 @@ from typing import Dict, List, Optional, Union
 
 import numpy as np
 import torch
-from transformers.video_utils import VideoMetadata
+from transformers.video_utils import VideoMetadata, make_batched_metadata
 
 from sglang.srt.managers.req_types import MultimodalProcessorOutput
 from sglang.srt.models.gemma4_audio import _SSCP_CONV_STRIDE_SIZES
@@ -43,8 +43,6 @@ class Gemma4SGLangProcessor(SGLangBaseProcessor):
         self.IM_START_TOKEN_ID = hf_config.boi_token_id
         self.IM_END_TOKEN_ID = hf_config.eoi_token_id
 
-        self.AUDIO_START_TOKEN_ID = hf_config.boa_token_id
-        self.AUDIO_END_TOKEN_ID = hf_config.eoa_token_id
         self.mm_tokens = MultimodalSpecialTokens(
             image_token="<|image|>",
             image_token_id=hf_config.image_token_id,
@@ -85,7 +83,14 @@ class Gemma4SGLangProcessor(SGLangBaseProcessor):
     def _video_decoder_to_tensor(
         self, vdw: VideoDecoderWrapper
     ) -> tuple[torch.Tensor, VideoMetadata]:
-        """Sample uint8 frames and retain source timing for HF prompt timestamps."""
+        """Return the sampled (frames, C, H, W) tensor and source frame metadata.
+
+        SGLang's load_video returns VideoDecoderWrapper which the HF
+        Gemma4VideoProcessor does not recognise (expects torch.Tensor or
+        np.ndarray).  We replicate HF's uniform frame sampling here to
+        avoid materialising the entire video in memory, then delegate the
+        rest (resize, patchify, position IDs) to the HF video processor.
+        """
         total = len(vdw)
         num_frames = getattr(
             getattr(self._processor, "video_processor", None),
@@ -97,11 +102,13 @@ class Gemma4SGLangProcessor(SGLangBaseProcessor):
         else:
             indices = torch.arange(0, total, total / num_frames).int().tolist()
         frames_np = vdw.get_frames_at(indices)  # (N, H, W, C)
-        frames = torch.from_numpy(frames_np).permute(0, 3, 1, 2).contiguous()
+        fps = vdw.avg_fps
         metadata = VideoMetadata(
-            total_num_frames=total, fps=vdw.avg_fps, frames_indices=indices
+            total_num_frames=total,
+            fps=fps if fps and fps > 0 else None,
+            frames_indices=indices,
         )
-        return frames, metadata
+        return torch.from_numpy(frames_np).permute(0, 3, 1, 2).contiguous(), metadata
 
     def process_mm_data(
         self, input_text, images=None, videos=None, audios=None, **kwargs
@@ -117,21 +124,28 @@ class Gemma4SGLangProcessor(SGLangBaseProcessor):
                 padded.append(a)
             audios = padded
         if videos:
-            converted, metadata = [], []
-            for video in videos:
-                if isinstance(video, VideoDecoderWrapper):
-                    frames, info = self._video_decoder_to_tensor(video)
-                else:
-                    frames = video
-                    info = VideoMetadata(
-                        total_num_frames=len(video),
-                        frames_indices=list(range(len(video))),
-                    )
-                converted.append(frames)
-                metadata.append(info)
-            videos = converted
-            kwargs.setdefault("video_metadata", metadata)
+            sampled = [
+                self._video_decoder_to_tensor(video)
+                if isinstance(video, VideoDecoderWrapper)
+                else (video, None)
+                for video in videos
+            ]
+            videos, sampled_metadata = map(list, zip(*sampled))
             kwargs.setdefault("do_sample_frames", False)
+            if (
+                not kwargs["do_sample_frames"]
+                and "video_metadata" not in kwargs
+                and any(item is not None for item in sampled_metadata)
+            ):
+                kwargs.setdefault("videos_kwargs", {}).setdefault(
+                    "video_metadata",
+                    [
+                        item
+                        if item is not None
+                        else make_batched_metadata([video], None)[0]
+                        for video, item in zip(videos, sampled_metadata)
+                    ],
+                )
         return super().process_mm_data(
             input_text, images=images, videos=videos, audios=audios, **kwargs
         )
