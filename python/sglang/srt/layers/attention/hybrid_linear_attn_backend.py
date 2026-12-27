@@ -15,6 +15,7 @@ from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
     fused_conv_window_scatter_with_mask,
     fused_mamba_state_scatter_with_mask,
     scatter_mamba_states_after_mtp_verify,
+    scatter_mamba_states_torch,
     track_mamba_states_all_layers,
     track_mamba_states_if_needed,
 )
@@ -2442,27 +2443,9 @@ class HybridLinearAttnBackend(AttentionBackend):
             )
             return
 
-        device = dst.device
-        dst_indices = dst_indices_raw.to(device=device, dtype=torch.long)
-        steps = step_indices_raw.to(device=device, dtype=torch.long)
-        src_indices = (
-            torch.arange(steps.shape[0], device=device, dtype=torch.long)
-            if src_indices_raw is None
-            else src_indices_raw.to(device=device, dtype=torch.long)
+        scatter_mamba_states_torch(
+            dst, src, dst_indices_raw, step_indices_raw, src_indices_raw
         )
-        valid = (
-            (steps >= 0)
-            & (steps < src.shape[2])
-            & (dst_indices >= 0)
-            & (dst_indices < dst.shape[1])
-            & (src_indices < src.shape[1])
-        )
-        valid_indices = valid.nonzero(as_tuple=True)[0]
-        if valid_indices.numel() == 0:
-            return
-        dst[:, dst_indices[valid_indices]] = src[
-            :, src_indices[valid_indices], steps[valid_indices]
-        ]
 
     def _update_ple_state_after_mtp_verify(
         self,
