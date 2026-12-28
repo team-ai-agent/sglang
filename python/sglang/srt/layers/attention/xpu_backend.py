@@ -342,13 +342,7 @@ class XPUAttentionBackend(AttentionBackend):
     ):
         super().__init__()
 
-        # With the XPU monokernel no step reads the host copy of seq_lens: the captured
-        # graphs' replay metadata is built from the device tensors, so the scheduler's
-        # per-step D2H (and the wait for the previous verify it implies) is skipped.
-        # Without it the default (True) is kept and nothing changes.
-        self.needs_cpu_seq_lens = not getattr(
-            get_exec().kernel, "enable_xpu_monokernel", False
-        )
+        self.needs_cpu_seq_lens = self._needs_host_seq_lens()
 
         assert not (
             model_runner.sliding_window_size is not None
@@ -532,6 +526,19 @@ class XPUAttentionBackend(AttentionBackend):
         self.bidirectional_block_ids = None
         # Set with the ids by models whose full-attention layers stay causal.
         self.bidirectional_sliding_layers_only = False
+
+    @staticmethod
+    def _needs_host_seq_lens() -> bool:
+        """Whether the scheduler must keep a host copy of seq_lens for this backend
+        (decide_needs_cpu_seq_lens). No step needs one: the captured graphs' replay
+        metadata is built from the device tensors, and an eager step reads the
+        lengths back itself. Without it, under spec v2, the scheduler skips the
+        per-step D2H and the wait for the previous verify that implies, so the host
+        prepares and launches the next draft while the verify still runs.
+        SGLANG_XPU_HOST_SEQ_LENS=1 keeps the copy, except with the XPU monokernel."""
+        return envs.SGLANG_XPU_HOST_SEQ_LENS.get() and not getattr(
+            get_exec().kernel, "enable_xpu_monokernel", False
+        )
 
     @staticmethod
     def _max_seq_len(forward_batch: ForwardBatch) -> int:

@@ -381,6 +381,10 @@ class Envs:
     SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4 = EnvBool(False)
     # MTP/EAGLE drafts on XPU read a private FP8 (W8A16) copy of the lm_head.
     SGLANG_DISABLE_XPU_DRAFT_LM_HEAD_FP8 = EnvBool(False)
+    # XPU attention backend: keep the scheduler's per-step host copy of seq_lens
+    # under spec v2 (one D2H plus a host wait for the previous verify per step).
+    # False (default): graph replays and eager steps use the device lengths.
+    SGLANG_XPU_HOST_SEQ_LENS = EnvBool(False)
     # XPU: sliding-window attention of a few query rows per request (the
     # DFLASH draft block) runs the split-window Triton kernel instead of the
     # sgl-kernel-xpu prefill kernel.

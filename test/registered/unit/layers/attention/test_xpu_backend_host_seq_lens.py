@@ -8,6 +8,7 @@ import torch
 # Loaded before the patch.dict stub below, which unloads every module first
 # imported inside it while their torch op registrations stay.
 import sglang.srt.model_executor.forward_batch_info  # noqa: F401
+from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
 
 with patch.dict(
@@ -27,15 +28,29 @@ with patch.dict(
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
+def _exec(monokernel):
+    return SimpleNamespace(kernel=SimpleNamespace(enable_xpu_monokernel=monokernel))
+
+
 class TestXpuBackendHostSeqLens(unittest.TestCase):
-    """With the XPU monokernel the attention backend opts out of the scheduler's host
-    copy of seq_lens (decide_needs_cpu_seq_lens), which spares every speculative step the wait for the
+    """The XPU attention backend opts out of the scheduler's host copy of seq_lens
+    (decide_needs_cpu_seq_lens), which spares every speculative step the wait for the
     previous verify's lengths; an eager step without the copy reads them back."""
 
-    def test_the_opt_out_is_per_instance_and_off_by_default(self):
-        """Only a backend built with --enable-xpu-monokernel opts out (in __init__);
-        the class keeps the default, so every other XPU server is unchanged."""
+    def test_the_opt_out_is_per_instance_and_on_by_default(self):
+        """__init__ sets the instance flag from _needs_host_seq_lens; the class keeps
+        the base default. SGLANG_XPU_HOST_SEQ_LENS=1 keeps the host copy, except with
+        the XPU monokernel."""
         self.assertTrue(XPUAttentionBackend.needs_cpu_seq_lens)
+        # The module left sys.modules with the stub above: patch its globals.
+        module_globals = XPUAttentionBackend._needs_host_seq_lens.__globals__
+        for monokernel in (False, True):
+            with patch.dict(module_globals, get_exec=lambda m=monokernel: _exec(m)):
+                self.assertFalse(XPUAttentionBackend._needs_host_seq_lens())
+                with envs.SGLANG_XPU_HOST_SEQ_LENS.override(True):
+                    self.assertEqual(
+                        XPUAttentionBackend._needs_host_seq_lens(), not monokernel
+                    )
 
     def test_the_longest_sequence_comes_from_the_host_copy_when_there_is_one(self):
         batch = SimpleNamespace(
@@ -73,7 +88,7 @@ class TestXpuBackendHostSeqLens(unittest.TestCase):
                 pass
 
         backend = _Backend()
-        backend.needs_cpu_seq_lens = False  # the XPU monokernel's setting
+        backend.needs_cpu_seq_lens = False  # the default (see _needs_host_seq_lens)
         backend.page_size = 64
         backend.topk = 1
         backend.max_kv_len = width * 64 + 17  # the bound never exceeds the pool's rows
@@ -128,8 +143,8 @@ class TestXpuBackendHostSeqLens(unittest.TestCase):
             backend._init_full_cg_decode_metadata(batch, in_capture=False)
         self.assertEqual(metadata.max_seq_len_k, width * 64 - 5)
 
-    def test_graph_replay_without_the_monokernel_keeps_the_device_read(self):
-        """Without the XPU monokernel (needs_cpu_seq_lens stays True) a replay that
+    def test_graph_replay_with_the_host_copy_kept_keeps_the_device_read(self):
+        """With SGLANG_XPU_HOST_SEQ_LENS=1 (needs_cpu_seq_lens True) a replay that
         has no host copy reads the lengths back, as before."""
 
         class _Backend(XPUAttentionBackend):
@@ -138,7 +153,7 @@ class TestXpuBackendHostSeqLens(unittest.TestCase):
 
         bs, width = 2, 64
         backend = _Backend()
-        self.assertTrue(backend.needs_cpu_seq_lens)  # the class default
+        backend.needs_cpu_seq_lens = True  # SGLANG_XPU_HOST_SEQ_LENS=1
         backend.page_size = 64
         backend.topk = 1
         backend.is_encoder_decoder = False
