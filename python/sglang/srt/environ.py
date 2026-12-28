@@ -385,6 +385,9 @@ class Envs:
     # under spec v2 (one D2H plus a host wait for the previous verify per step).
     # False (default): graph replays and eager steps use the device lengths.
     SGLANG_XPU_HOST_SEQ_LENS = EnvBool(False)
+    # XPU: BF16 linears of at most 16 rows (decode-size verify / draft blocks)
+    # run sgl-kernel-xpu's decode GEMM instead of the generic GEMM.
+    SGLANG_XPU_BF16_DECODE_GEMM = EnvBool(True)
     # XPU: sliding-window attention of a few query rows per request (the
     # DFLASH draft block) runs the split-window Triton kernel instead of the
     # sgl-kernel-xpu prefill kernel.

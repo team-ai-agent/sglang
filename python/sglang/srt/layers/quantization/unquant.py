@@ -19,6 +19,10 @@ from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.ops.gemm.sm120_pdl_gemv import sm120_pdl_gemv, use_sm120_pdl_gemv
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.xpu.kernels.bf16_decode_linear import (
+    xpu_bf16_decode_linear,
+    xpu_bf16_decode_linear_applies,
+)
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.amx_utils import (
     CPUQuantMethod,
@@ -85,6 +89,7 @@ from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cuda = is_cuda()
 _is_hip = is_hip()
+_is_xpu = is_xpu()
 _is_cpu = is_cpu()
 _is_npu = is_npu()
 _use_aiter = use_aiter()
@@ -1258,6 +1263,9 @@ class UnquantizedLinearMethod(_UnquantizedWeightMixin, LinearMethodBase):
                 # keeping the per-shape kernel choice.
                 return bf16_gemm_dispatch(x, layer.weight, bias)
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
+
+        if _is_xpu and xpu_bf16_decode_linear_applies(x, layer.weight, bias):
+            return xpu_bf16_decode_linear(x, layer.weight, bias)
 
         # SM12x auto path; hopper_bf16_gemv is the opt-in gemv backend's 1-row kernel.
         if _sm120_pdl_gemv_eligible(x, layer.weight, bias, layer):
