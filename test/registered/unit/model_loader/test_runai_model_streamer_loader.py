@@ -165,8 +165,9 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
             )
 
     def test_iterator_streams_to_device_only_when_distributed(self):
-        """Distributed streaming broadcasts into device memory on CUDA-alike and
-        XPU; every other combination must stream into host memory."""
+        """Distributed streaming broadcasts into device memory on CUDA-alike, and on
+        XPU when there are peers; every other combination must stream into host
+        memory."""
         stream_devices = []
 
         class FakeStreamer:
@@ -183,14 +184,27 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
             def get_tensors(self):
                 return iter(())
 
-        for cuda_alike, xpu, is_distributed, device, expected in (
-            (True, False, True, "cuda:0", "cuda:0"),
-            (False, True, True, "xpu:0", "xpu:0"),
-            (False, True, False, "xpu:0", "cpu"),
-            (False, False, True, "npu:0", "cpu"),
+        for cuda_alike, xpu, is_distributed, world_size, device, expected in (
+            (True, False, True, 1, "cuda:0", "cuda:0"),
+            (False, True, True, 2, "xpu:0", "xpu:0"),
+            (False, True, True, 1, "xpu:0", "cpu"),
+            (False, True, False, 2, "xpu:0", "cpu"),
+            (False, False, True, 2, "npu:0", "cpu"),
         ):
             with (
-                self.subTest(cuda_alike=cuda_alike, xpu=xpu, dist=is_distributed),
+                self.subTest(
+                    cuda_alike=cuda_alike,
+                    xpu=xpu,
+                    dist=is_distributed,
+                    world_size=world_size,
+                ),
+                patch.object(
+                    torch.distributed, "is_initialized", return_value=world_size > 1
+                ),
+                patch.object(
+                    torch.distributed, "get_world_size", return_value=world_size
+                ),
+                patch.object(torch.distributed, "get_rank", return_value=0),
                 patch.dict(
                     sys.modules,
                     {

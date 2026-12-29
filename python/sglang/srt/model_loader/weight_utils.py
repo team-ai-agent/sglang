@@ -2067,6 +2067,17 @@ def composed_weight_loader(
     return composed_loader
 
 
+def _copy_into_pinned_staging(
+    *, tensor: torch.Tensor, staging: Optional[torch.Tensor]
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    nbytes = tensor.numel() * tensor.element_size()
+    if staging is None or staging.numel() < nbytes:
+        staging = torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
+    staged = staging[:nbytes].view(tensor.dtype).view(tensor.shape)
+    staged.copy_(tensor)
+    return staged, staging
+
+
 def runai_safetensors_weights_iterator(
     hf_weights_files: List[str],
     is_distributed: bool = False,
@@ -2093,9 +2104,15 @@ def runai_safetensors_weights_iterator(
     # one slice of it. Streaming to the GPU would put the whole tensor on every
     # rank's GPU, so those ranks stream to host memory and copy only the slice.
     one_rank = model_parallel_is_initialized() and get_parallel().tp_size == 1
+    # Workaround for SGLANGT-2326: an XPU copy out of the streamer's pageable host
+    # ring can hang in Level Zero v2; drop the pinned staging once that is fixed.
+    has_peers = (
+        torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1
+    )
+    stage_in_pinned_memory = is_xpu() and not (is_distributed and has_peers)
     device = (
         device
-        if (is_distributed and (is_cuda_alike() or is_xpu()))
+        if (is_distributed and (is_cuda_alike() or (is_xpu() and has_peers)))
         or (one_rank and is_cuda_alike())
         else "cpu"
     )
@@ -2120,11 +2137,19 @@ def runai_safetensors_weights_iterator(
             mininterval=2,
         )
 
+        staging = None
         for name, tensor in tensor_iter:
+            if stage_in_pinned_memory:
+                tensor, staging = _copy_into_pinned_staging(
+                    tensor=tensor, staging=staging
+                )
             setattr(tensor, RUNAI_STREAMER_TENSOR_ATTR, True)
             # Views and detach() share storage but do not inherit tensor attributes.
             setattr(tensor.untyped_storage(), RUNAI_STREAMER_TENSOR_ATTR, True)
             yield name, tensor
+            if stage_in_pinned_memory:
+                # The next tensor overwrites the buffer; drain copies still reading it.
+                current_platform.synchronize()
 
 
 def set_runai_streamer_env(load_config: LoadConfig):
