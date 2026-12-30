@@ -109,6 +109,13 @@ if is_cpu() or is_cuda() or _is_gfx95_supported or is_xpu():
     )
 
 
+if is_xpu():
+    from sglang.srt.layers.quantization.w8a16_int8 import Int8W8A16Config
+
+    # Online weight-only INT8 for BF16 dense layers (the Xe2 int8_linear GEMM).
+    BASE_QUANTIZATION_METHODS.update({"w8a16_int8": Int8W8A16Config})
+
+
 if is_npu():
     BASE_QUANTIZATION_METHODS.update(
         {

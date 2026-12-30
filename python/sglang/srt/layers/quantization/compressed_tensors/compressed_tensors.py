@@ -137,6 +137,7 @@ class CompressedTensorsConfig(QuantizationConfig):
         config: Optional[Dict[str, Any]] = None,
         packed_modules_mapping: Optional[Dict[str, List[str]]] = None,
         linear_fp8_config: Optional[Any] = None,
+        linear_int8_config: Optional[Any] = None,
     ):
         super().__init__()
         self.ignore = ignore
@@ -149,6 +150,7 @@ class CompressedTensorsConfig(QuantizationConfig):
         self.config = config
         self.packed_modules_mapping = packed_modules_mapping or {}
         self.linear_fp8_config = linear_fp8_config
+        self.linear_int8_config = linear_int8_config
         # Model adapters set these when their checkpoints name only quantized
         # modules in `targets`, when layer prefixes differ from those names, or
         # when every routed expert of a fused bank must resolve one scheme.
@@ -255,6 +257,10 @@ class CompressedTensorsConfig(QuantizationConfig):
                 ):
                     return UnquantizedLinearMethod()
                 return Fp8LinearMethod(self.linear_fp8_config)
+            # linear_int8_config (XPU): online weight-only INT8 for the same
+            # layers; its ignored_layers keep BF16.
+            if self.linear_int8_config is not None:
+                return self.linear_int8_config.get_quant_method(layer, prefix)
             scheme = self.get_linear_scheme(layer=layer, layer_name=prefix)
             if scheme is None:
                 return UnquantizedLinearMethod()
@@ -405,6 +411,17 @@ class CompressedTensorsConfig(QuantizationConfig):
                 weight_block_size=fp8_cfg.get("weight_block_size"),
             )
 
+        # Parse linear_int8_config (XPU online weight-only INT8 for the dense
+        # layers). Format: {"ignored_layers": [...]}
+        linear_int8_config = None
+        if "linear_int8_config" in config:
+            from sglang.srt.layers.quantization.w8a16_int8 import Int8W8A16Config
+
+            linear_int8_config = Int8W8A16Config(
+                ignored_layers=config["linear_int8_config"].get("ignored_layers"),
+                packed_modules_mapping=packed_modules_mapping,
+            )
+
         return cls(
             target_scheme_map=target_scheme_map,
             ignore=ignore,
@@ -415,6 +432,7 @@ class CompressedTensorsConfig(QuantizationConfig):
             config=config,
             packed_modules_mapping=packed_modules_mapping,
             linear_fp8_config=linear_fp8_config,
+            linear_int8_config=linear_int8_config,
         )
 
     @classmethod

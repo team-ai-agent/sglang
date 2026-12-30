@@ -52,6 +52,7 @@ QUANTIZATION_CHOICES = [
     "petit_nvfp4",
     "w8a8_int8",  # mentioned in quantization.md documentation, supporting compressed-tensors quant_method.
     "w8a8_fp8",  # mentioned in quantization.md documentation, supporting compressed-tensors quant_method.
+    "w8a16_int8",  # XPU: linear online weight-only INT8 quantization.
     "moe_wna16",  # custom loading logic for gptq/awq checkpoints (likely untested/unused)
     "w4afp8",
     "mxfp4",  # MOE-only.
