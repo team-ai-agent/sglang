@@ -1,6 +1,12 @@
+from functools import lru_cache
+
 import torch
 from sgl_kernel import gated_delta_rule, gated_delta_rule_verify
-from sgl_kernel.mamba import causal_conv1d_update_verify_xpu, causal_conv1d_update_xpu
+from sgl_kernel.mamba import (
+    causal_conv1d_fn_xpu,
+    causal_conv1d_update_verify_xpu,
+    causal_conv1d_update_xpu,
+)
 
 from sglang.kernels.ops.attention.linear.fused_gdn_gating import fused_gdn_gating
 from sglang.srt.environ import envs
@@ -34,6 +40,58 @@ def causal_conv1d_verify_xpu(
         activation=activation,
         cache_indices=conv_state_indices,
     )
+
+
+@lru_cache(maxsize=1)
+def _has_conv1d_fwd_out() -> bool:
+    return hasattr(torch.ops.sgl_kernel, "causal_conv1d_fwd_out")
+
+
+def causal_conv1d_fn_xpu_dispatch(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    conv_states: torch.Tensor | None = None,
+    query_start_loc: torch.Tensor | None = None,
+    cache_indices: torch.Tensor | None = None,
+    has_initial_state: torch.Tensor | None = None,
+    activation: str | None = "silu",
+    pad_slot_id: int = -1,
+    **kwargs,
+) -> torch.Tensor:
+    """Prefill conv1d into a fresh tensor instead of in place over ``x``.
+
+    In place, a time-tiled launch (long prefill chunks) computes into scratch
+    and copies the whole [dim, tokens] result back into ``x``: 120 us of a 4K
+    chunk at TP2 on B70, every GDN layer. Same kernel and values either way.
+    """
+    if not _has_conv1d_fwd_out():
+        return causal_conv1d_fn_xpu(
+            x,
+            weight,
+            bias,
+            conv_states,
+            query_start_loc,
+            cache_indices,
+            has_initial_state,
+            activation,
+            pad_slot_id,
+            **kwargs,
+        )
+    out = torch.empty_like(x)
+    torch.ops.sgl_kernel.causal_conv1d_fwd_out(
+        x,
+        weight,
+        bias,
+        conv_states,
+        query_start_loc,
+        cache_indices,
+        has_initial_state,
+        activation in ["silu", "swish"],
+        pad_slot_id,
+        out,
+    )
+    return out
 
 
 def causal_conv1d_update_xpu_dispatch(
