@@ -2111,15 +2111,23 @@ class Qwen4ExpLayerExtensionMixin:
             rms_norm_eps=config.rms_norm_eps,
             hc_per_branch_norm=True,
         )
+        # Quant configs that cover hyper-connections (the XPU INT8 mix) see the
+        # sites under the layer's prefix, without the block-type segment.
+        hc_prefix = prefix.replace(".linear_attn", "").replace(".self_attn", "")
+        hc_prefix = f"{hc_prefix}." if hc_prefix else ""
         self.attn_hyper_connection = GatedResidual(
             hc_config,
             use_mix=True,
             use_combine=True,
+            quant_config=quant_config,
+            prefix=f"{hc_prefix}attn_hyper_connection",
         )
         self.mlp_hyper_connection = GatedResidual(
             hc_config,
             use_mix=True,
             use_combine=True,
+            quant_config=quant_config,
+            prefix=f"{hc_prefix}mlp_hyper_connection",
         )
         self.attn_boundary, self.ffn_boundary = _build_qwen4_exp_stages(
             config,
@@ -2649,7 +2657,14 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             hc_per_branch_norm=True,
         )
         self.hyper_connection_mixer = (
-            GatedResidual(hc_config, use_combine=False)
+            GatedResidual(
+                hc_config,
+                use_combine=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.hyper_connection_mixer"
+                if prefix
+                else "hyper_connection_mixer",
+            )
             if self.pp_group.is_last_rank
             else PPMissingLayer()
         )

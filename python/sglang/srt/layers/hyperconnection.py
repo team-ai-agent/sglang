@@ -1,5 +1,5 @@
 from functools import lru_cache
-from typing import NamedTuple, Optional
+from typing import Any, NamedTuple, Optional
 
 import msgspec
 import torch
@@ -40,6 +40,9 @@ if _is_xpu:
         hc_mix_prefill_xpu_supported,
         hc_mix_xpu,
         hc_mix_xpu_supported,
+    )
+    from sglang.srt.hardware_backend.xpu.quantization.int8_w8a16 import (
+        dequantize_int8_per_row,
     )
 # Past this the fused kernel's one-program-per-branch gate loses to the JIT
 # combine plus a separate norm (41 vs 29 us at 2048 rows on MI355X).
@@ -225,6 +228,8 @@ class GatedResidual(nn.Module):
         use_mix: bool = True,
         use_combine: bool = True,
         role: Optional[str] = None,
+        quant_config: Optional[Any] = None,
+        prefix: str = "",
     ):
         super().__init__()
 
@@ -388,6 +393,68 @@ class GatedResidual(nn.Module):
         # on NPU with compatible dependencies.
         self._mix_compute = torch.compile(_mix_compute, disable=_is_npu)
         self._combine_compute = torch.compile(_combine_compute, disable=_is_npu)
+
+        # XPU: online INT8 mix weights for an Int8W8A16Config with hc_mix. The
+        # loader quantizes them through quant_method.process_weights_after_loading,
+        # which sets xpu_int8_mix.
+        self.xpu_int8_mix = False
+        if use_mix and _is_xpu and quant_config is not None:
+            from sglang.srt.layers.quantization.w8a16_int8 import (
+                get_int8_hc_mix_quant_method,
+            )
+
+            quant_method = get_int8_hc_mix_quant_method(quant_config, self, prefix)
+            if quant_method is not None:
+                self.quant_method = quant_method
+
+    def _xpu_int8_mix(
+        self, hyper_input_normed: torch.Tensor
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """``mix`` over INT8 mix weights: ``hc_mix_xpu`` on them at decode row
+        counts, else the BF16 paths on dequantized copies."""
+        down, up = self.input_mix_weight_down, self.input_mix_weight_up
+        batch_invariant = is_batch_invariant_mode_enabled()
+        if not batch_invariant and hc_mix_xpu_supported(
+            hyper_input_normed,
+            down.weight,
+            up.weight,
+            self.hc_count,
+            self.hidden_size,
+            w_down_scale=down.weight_scale,
+            w_up_scale=up.weight_scale,
+        ):
+            mixed_input = hc_mix_xpu(
+                hyper_input_normed,
+                down.weight,
+                up.weight,
+                self.hc_count,
+                self.hidden_size,
+                w_down_scale=down.weight_scale,
+                w_up_scale=up.weight_scale,
+            )
+            return mixed_input, None
+        dtype = self.params_dtype
+        w_down = dequantize_int8_per_row(down.weight, down.weight_scale, dtype)
+        w_up = dequantize_int8_per_row(up.weight, up.weight_scale, dtype)
+        if not batch_invariant and hc_mix_prefill_xpu_supported(
+            hyper_input_normed, w_down, w_up, self.hc_count, self.hidden_size
+        ):
+            return hc_mix_prefill_xpu(
+                hyper_input_normed,
+                w_down,
+                w_up,
+                self.hc_count,
+                self.hidden_size,
+                (
+                    self.block_inject_weight.weight
+                    if self.block_inject_weight is not None
+                    else None
+                ),
+            )
+        mixed_input = self._mix_compute(
+            hyper_input_normed, w_down, w_up, self.hc_count, self.hidden_size
+        ).to(dtype)
+        return mixed_input, None
 
     def _flydsl_mix_ok(self) -> bool:
         if self._mix_flydsl_ok is None:
@@ -584,7 +651,9 @@ class GatedResidual(nn.Module):
             hyper_input_normed = self.hc_norm(
                 hyper_input.unflatten(-1, (self.hc_count, self.hidden_size))
             ).flatten(-2)
-        if _is_npu:
+        if _is_xpu and self.xpu_int8_mix:
+            mixed_input, xpu_inject = self._xpu_int8_mix(hyper_input_normed)
+        elif _is_npu:
             from sgl_kernel_npu.operators.hyper_conn import hc_mix
 
             mixed_input = hc_mix(

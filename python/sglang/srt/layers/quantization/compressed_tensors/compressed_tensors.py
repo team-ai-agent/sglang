@@ -272,7 +272,10 @@ class CompressedTensorsConfig(QuantizationConfig):
         if isinstance(layer, ParallelLMHead):
             scheme = self.get_lm_head_scheme(layer=layer, layer_name=prefix)
             if scheme is None:
-                # Unquantized head: fall back to the embedding default.
+                # Unquantized head: linear_int8_config's (XPU) INT8 head when it
+                # asks for one, else the embedding default.
+                if self.linear_int8_config is not None:
+                    return self.linear_int8_config.get_quant_method(layer, prefix)
                 return None
             layer.scheme = scheme
             return CompressedTensorsLinearMethod(self)
@@ -412,14 +415,19 @@ class CompressedTensorsConfig(QuantizationConfig):
             )
 
         # Parse linear_int8_config (XPU online weight-only INT8 for the dense
-        # layers). Format: {"ignored_layers": [...]}
+        # layers). Format: {"ignored_layers": [...], "lm_head": bool,
+        # "hc_mix": bool}; the last two also quantize an unquantized
+        # ParallelLMHead / the hyper-connection mixes.
         linear_int8_config = None
         if "linear_int8_config" in config:
             from sglang.srt.layers.quantization.w8a16_int8 import Int8W8A16Config
 
+            int8_cfg = config["linear_int8_config"]
             linear_int8_config = Int8W8A16Config(
-                ignored_layers=config["linear_int8_config"].get("ignored_layers"),
+                ignored_layers=int8_cfg.get("ignored_layers"),
                 packed_modules_mapping=packed_modules_mapping,
+                lm_head=int8_cfg.get("lm_head", False),
+                hc_mix=int8_cfg.get("hc_mix", False),
             )
 
         return cls(

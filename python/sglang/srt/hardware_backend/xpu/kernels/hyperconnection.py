@@ -66,7 +66,9 @@ def _hc_down_kernel(
     for k in range(k_start, k_start + K_PER_SPLIT, BLOCK_K):
         w = w_desc.load([pid_n * BLOCK_N, k])
         x = x_desc.load([pid_m * BLOCK_M, k])
-        acc += tl.dot(w, tl.trans(x))
+        # INT8 weights widen exactly to x's dtype; the row scale is applied
+        # after the split-K reduction.
+        acc += tl.dot(w.to(x.dtype), tl.trans(x))
     acc = tl.trans(acc)
     tl.store(
         part_ptr + pid_s * M * N + offs_m.to(tl.int64)[:, None] * N + offs_n[None, :],
@@ -78,11 +80,14 @@ def _hc_down_kernel(
 @triton.jit
 def _hc_down_finish_kernel(
     part_ptr,
+    scale_ptr,
     d_ptr,
     numel,
+    N: tl.constexpr,
     HC: tl.constexpr,
     SPLITS: tl.constexpr,
     BLOCK: tl.constexpr,
+    SCALED: tl.constexpr,
 ):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < numel
@@ -90,6 +95,9 @@ def _hc_down_finish_kernel(
     # Fixed summation order: replays are deterministic.
     for s in tl.static_range(SPLITS):
         acc += tl.load(part_ptr + s * numel + offs, mask=mask, other=0.0)
+    if SCALED:
+        # INT8 weights: one fp32 scale per output column of ``down``.
+        acc *= tl.load(scale_ptr + offs % N, mask=mask, other=0.0)
     lin = acc.to(d_ptr.dtype.element_ty).to(tl.float32) / HC
     d = lin * tl.sigmoid(lin)
     tl.store(d_ptr + offs, d.to(d_ptr.dtype.element_ty), mask=mask)
@@ -99,6 +107,7 @@ def _hc_down_finish_kernel(
 def _hc_up_mix_kernel(
     d_ptr,
     w_ptr,
+    scale_ptr,
     xn_ptr,
     out_ptr,
     M,
@@ -110,6 +119,7 @@ def _hc_up_mix_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_J: tl.constexpr,
     BLOCK_R: tl.constexpr,
+    SCALED: tl.constexpr,
 ):
     # Swapped operands, as in _hc_down_kernel.
     pid_m = tl.program_id(0)
@@ -130,7 +140,10 @@ def _hc_up_mix_kernel(
         for r in tl.static_range(0, R, BLOCK_R):
             w = w_desc.load([h * HS + pid_j * BLOCK_J, r])
             d = d_desc.load([pid_m * BLOCK_M, r])
-            u += tl.dot(w, tl.trans(d))
+            u += tl.dot(w.to(d.dtype), tl.trans(d))
+        if SCALED:
+            # INT8 weights: one fp32 scale per ``up`` row (output column).
+            u *= tl.load(scale_ptr + h * HS + offs_j)[:, None]
         gate = tl.sigmoid(tl.trans(u).to(out_ptr.dtype.element_ty).to(tl.float32))
         xn = tl.load(
             xn_ptr + rows * xn_row_stride + (h * HS + offs_j)[None, :],
@@ -244,10 +257,35 @@ def _mix_config(rows: int) -> _MixConfig:
     return _MixConfig(64, 8, 64, 64, 4, 16, 32, 128, 4)
 
 
+def _mix_config_int8(rows: int) -> _MixConfig:
+    # INT8 weights, tuned the same way (B70, whole mix per site in an XPU graph:
+    # 18.6 vs 20.5 us for BF16 at 8 rows, 19.1 vs 23.1 at 32, even at 64-128,
+    # 41.0 vs 39.4 at 192).
+    if rows <= 16:
+        return _MixConfig(16, 8, 64, 128, 8, 16, 32, 64, 8)
+    if rows <= 64:
+        return _MixConfig(32, 8, 64, 128, 16, 16, 32, 64, 4)
+    if rows <= 128:
+        return _MixConfig(32, 8, 128, 64, 16, 16, 64, 64, 4)
+    return _MixConfig(32, 8, 128, 64, 16, 16, 32, 64, 4)
+
+
 def _is_bf16_or_fp16(*tensors: torch.Tensor) -> bool:
     dtype = tensors[0].dtype
     return dtype in (torch.bfloat16, torch.float16) and all(
         t.dtype == dtype for t in tensors
+    )
+
+
+def _int8_scales_ok(w: torch.Tensor, scale: Optional[torch.Tensor]) -> bool:
+    """INT8 weights need their fp32 per-row scales; float weights take none."""
+    if w.dtype != torch.int8:
+        return scale is None
+    return (
+        scale is not None
+        and scale.dtype == torch.float32
+        and scale.is_contiguous()
+        and scale.numel() == w.shape[0]
     )
 
 
@@ -257,11 +295,30 @@ def hc_mix_xpu_supported(
     w_up: torch.Tensor,
     hc_count: int,
     hidden_size: int,
+    w_down_scale: Optional[torch.Tensor] = None,
+    w_up_scale: Optional[torch.Tensor] = None,
 ) -> bool:
+    """BF16 / FP16 weights, or INT8 weights with fp32 per-row scales
+    (``w_down_scale`` [lowrank], ``w_up_scale`` [hc * hidden]), both or neither."""
     lowrank = w_down.shape[0]
     k = hc_count * hidden_size
+    if w_down.dtype == torch.int8 and w_up.dtype == torch.int8:
+        weights_ok = _int8_scales_ok(w_down, w_down_scale) and _int8_scales_ok(
+            w_up, w_up_scale
+        )
+        weights_ok = weights_ok and hyper_input_normed.dtype in (
+            torch.bfloat16,
+            torch.float16,
+        )
+    else:
+        weights_ok = (
+            w_down_scale is None
+            and w_up_scale is None
+            and _is_bf16_or_fp16(hyper_input_normed, w_down, w_up)
+        )
     return (
-        hyper_input_normed.is_xpu
+        weights_ok
+        and hyper_input_normed.is_xpu
         and hyper_input_normed.dim() == 2
         and hyper_input_normed.shape[0] <= HC_MIX_XPU_MAX_ROWS
         and hyper_input_normed.shape[1] == k
@@ -269,7 +326,6 @@ def hc_mix_xpu_supported(
         # Tensor descriptors need 16-byte aligned bases and row pitches.
         and hyper_input_normed.stride(0) % 8 == 0
         and hyper_input_normed.data_ptr() % 16 == 0
-        and _is_bf16_or_fp16(hyper_input_normed, w_down, w_up)
         and w_down.is_contiguous()
         and w_up.is_contiguous()
         and tuple(w_down.shape) == (lowrank, k)
@@ -287,14 +343,19 @@ def hc_mix_xpu(
     w_up: torch.Tensor,
     hc_count: int,
     hidden_size: int,
+    w_down_scale: Optional[torch.Tensor] = None,
+    w_up_scale: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """[rows, hc * hidden] normed streams -> [rows, hidden] mixed block input."""
+    """[rows, hc * hidden] normed streams -> [rows, hidden] mixed block input.
+
+    With INT8 ``w_down`` / ``w_up`` (``quantize_int8_per_row``), their fp32 row
+    scales multiply each projection's fp32 dot before it is rounded."""
     rows, k = hyper_input_normed.shape
     lowrank = w_down.shape[0]
     out = hyper_input_normed.new_empty((rows, hidden_size))
     if rows == 0:
         return out
-    cfg = _mix_config(rows)
+    cfg = _mix_config_int8(rows) if w_down.dtype == torch.int8 else _mix_config(rows)
     d = hyper_input_normed.new_empty((rows, lowrank))
     part = torch.empty(
         (cfg.down_splits, rows, lowrank),
@@ -324,11 +385,14 @@ def hc_mix_xpu(
     numel = rows * lowrank
     _hc_down_finish_kernel[(triton.cdiv(numel, 1024),)](
         part,
+        w_down_scale if w_down_scale is not None else part,
         d,
         numel,
+        N=lowrank,
         HC=hc_count,
         SPLITS=cfg.down_splits,
         BLOCK=1024,
+        SCALED=w_down_scale is not None,
         num_warps=4,
     )
     _hc_up_mix_kernel[
@@ -336,6 +400,7 @@ def hc_mix_xpu(
     ](
         d,
         w_up,
+        w_up_scale if w_up_scale is not None else d,
         hyper_input_normed,
         out,
         rows,
@@ -347,6 +412,7 @@ def hc_mix_xpu(
         BLOCK_M=cfg.up_block_m,
         BLOCK_J=cfg.up_block_j,
         BLOCK_R=cfg.up_block_r,
+        SCALED=w_up_scale is not None,
         num_warps=cfg.up_warps,
     )
     return out

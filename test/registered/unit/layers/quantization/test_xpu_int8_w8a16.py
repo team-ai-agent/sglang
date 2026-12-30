@@ -1,5 +1,6 @@
-"""Online weight-only INT8 (W8A16) for dense linears on XPU: quantization,
-the per-layer kernel gate, dispatch, and the linear_int8_config override."""
+"""Online weight-only INT8 (W8A16) on XPU: quantization, the per-layer kernel
+gate, dispatch for dense linears, the LM head and the hyper-connection mixes,
+and the linear_int8_config override."""
 
 import sys
 import unittest
@@ -10,15 +11,21 @@ import torch
 
 from sglang.srt.hardware_backend.xpu.quantization import int8_w8a16
 from sglang.srt.hardware_backend.xpu.quantization.int8_w8a16 import (
+    XpuInt8HcMixMethod,
     XpuInt8W8A16LinearMethod,
     quantize_int8_per_row,
 )
+from sglang.srt.layers.hyperconnection import GatedResidual
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
 )
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
-from sglang.srt.layers.quantization.w8a16_int8 import Int8W8A16Config
+from sglang.srt.layers.quantization.w8a16_int8 import (
+    Int8W8A16Config,
+    get_int8_hc_mix_quant_method,
+)
+from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -158,6 +165,114 @@ class TestInt8W8A16Config(unittest.TestCase):
         )
         self.assertIsInstance(config.linear_int8_config, Int8W8A16Config)
         self._check(config)
+        self.assertFalse(config.linear_int8_config.lm_head)
+        self.assertFalse(config.linear_int8_config.hc_mix)
+
+
+class TestInt8LmHeadAndHcMix(unittest.TestCase):
+    HC_PREFIX = "model.language_model.layers.0.attn_hyper_connection"
+
+    def setUp(self):
+        # get_quant_method only dispatches on the module type.
+        self.head = ParallelLMHead.__new__(ParallelLMHead)
+        self.site = GatedResidual.__new__(GatedResidual)
+
+    def test_options_default_off(self):
+        config = Int8W8A16Config.from_config({})
+        self.assertFalse(config.lm_head or config.hc_mix)
+        self.assertIsNone(config.get_quant_method(self.head, "lm_head"))
+        self.assertIsNone(config.get_quant_method(self.site, self.HC_PREFIX))
+
+    def test_lm_head_and_hc_mix_opt_in(self):
+        config = Int8W8A16Config.from_config({"lm_head": True, "hc_mix": True})
+        self.assertIsInstance(
+            config.get_quant_method(self.head, "lm_head"), XpuInt8W8A16LinearMethod
+        )
+        self.assertIsInstance(
+            config.get_quant_method(self.site, self.HC_PREFIX), XpuInt8HcMixMethod
+        )
+        ignored = Int8W8A16Config.from_config(
+            {
+                "lm_head": True,
+                "hc_mix": True,
+                "ignored_layers": ["lm_head", "attn_hyper_connection"],
+            }
+        )
+        self.assertIsNone(ignored.get_quant_method(self.head, "lm_head"))
+        self.assertIsNone(ignored.get_quant_method(self.site, self.HC_PREFIX))
+
+    def test_hc_mix_method_lookup(self):
+        on = Int8W8A16Config(hc_mix=True)
+        for quant_config in (on, SimpleNamespace(linear_int8_config=on)):
+            self.assertIsInstance(
+                get_int8_hc_mix_quant_method(quant_config, self.site, self.HC_PREFIX),
+                XpuInt8HcMixMethod,
+            )
+        # Other quant configs are not asked about hyper-connections.
+        for quant_config in (
+            None,
+            Int8W8A16Config(),
+            SimpleNamespace(linear_int8_config=None),
+            mock.Mock(spec=["get_quant_method"]),
+        ):
+            self.assertIsNone(
+                get_int8_hc_mix_quant_method(quant_config, self.site, self.HC_PREFIX)
+            )
+
+    def test_compressed_tensors_int8_lm_head(self):
+        config = CompressedTensorsConfig.from_config(
+            {
+                "quant_method": "compressed-tensors",
+                "format": "mixed-precision",
+                "config_groups": {},
+                "ignore": [],
+                "linear_int8_config": {"lm_head": True, "hc_mix": True},
+            }
+        )
+        self.assertTrue(config.linear_int8_config.hc_mix)
+        self.assertIsInstance(
+            config.get_quant_method(self.head, "lm_head"), XpuInt8W8A16LinearMethod
+        )
+
+    def _mix_site(self, lowrank=256, k=512):
+        site = torch.nn.Module()
+        site.hc_count, site.hidden_size = 4, k // 4
+        site.input_mix_weight_down = torch.nn.Linear(k, lowrank, bias=False)
+        site.input_mix_weight_up = torch.nn.Linear(lowrank, k, bias=False)
+        site.to(torch.bfloat16)
+        return site
+
+    def test_hc_mix_method_quantizes_mix_weights(self):
+        torch.manual_seed(0)
+        site = self._mix_site()
+        down = site.input_mix_weight_down.weight.detach().clone()
+        up = site.input_mix_weight_up.weight.detach().clone()
+        method = XpuInt8HcMixMethod()
+        with mock.patch.object(
+            int8_w8a16, "int8_hc_mix_weights_supported", return_value=True
+        ):
+            method.process_weights_after_loading(site)
+            self.assertTrue(site.xpu_int8_mix)
+            for linear, w in (
+                (site.input_mix_weight_down, down),
+                (site.input_mix_weight_up, up),
+            ):
+                q, scale = quantize_int8_per_row(w)
+                self.assertTrue(torch.equal(linear.weight, q))
+                self.assertTrue(torch.equal(linear.weight_scale, scale))
+            # A second call keeps the INT8 weights.
+            method.process_weights_after_loading(site)
+        self.assertTrue(site.xpu_int8_mix)
+        self.assertEqual(site.input_mix_weight_down.weight.dtype, torch.int8)
+
+    def test_hc_mix_method_keeps_unsupported_bf16(self):
+        site = self._mix_site()
+        down = site.input_mix_weight_down.weight.detach().clone()
+        # CPU weights: not taken by the XPU kernels.
+        XpuInt8HcMixMethod().process_weights_after_loading(site)
+        self.assertFalse(site.xpu_int8_mix)
+        self.assertTrue(torch.equal(site.input_mix_weight_down.weight, down))
+        self.assertFalse(hasattr(site.input_mix_weight_down, "weight_scale"))
 
 
 if __name__ == "__main__":
