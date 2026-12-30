@@ -47,6 +47,59 @@ def _has_conv1d_fwd_out() -> bool:
     return hasattr(torch.ops.sgl_kernel, "causal_conv1d_fwd_out")
 
 
+@lru_cache(maxsize=1)
+def _has_conv1d_fwd_split() -> bool:
+    return hasattr(torch.ops.sgl_kernel, "causal_conv1d_fwd_split")
+
+
+def _covers_all_tokens(x: torch.Tensor, seq_lens_cpu) -> bool:
+    return seq_lens_cpu is not None and int(sum(seq_lens_cpu)) == x.shape[-1]
+
+
+def causal_conv1d_split_xpu(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    widths: tuple[int, ...],
+    *,
+    conv_states: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    cache_indices: torch.Tensor,
+    has_initial_state: torch.Tensor,
+    activation: str | None,
+    seq_lens_cpu,
+) -> list[torch.Tensor] | None:
+    """Varlen prefill conv1d of ``x`` [dim, tokens] into per-width outputs.
+
+    Channels go, in order, to contiguous [tokens, width] tensors (the GDN
+    q / k / v), so the split copy after the conv is gone; values are bitwise
+    those of the in-place op. ``x`` may be a strided view of the input
+    projection. Returns None when the sgl-kernel op is missing or the
+    sequences do not cover every token (those columns would stay unwritten).
+    """
+    if not (
+        _has_conv1d_fwd_split()
+        and query_start_loc is not None
+        and sum(widths) == x.shape[0]
+        and _covers_all_tokens(x, seq_lens_cpu)
+    ):
+        return None
+    outs = [x.new_empty(x.shape[1], width) for width in widths]
+    torch.ops.sgl_kernel.causal_conv1d_fwd_split(
+        x,
+        weight,
+        bias,
+        conv_states,
+        query_start_loc,
+        cache_indices,
+        has_initial_state,
+        activation in ["silu", "swish"],
+        -1,
+        outs,
+    )
+    return outs
+
+
 def causal_conv1d_fn_xpu_dispatch(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -64,8 +117,12 @@ def causal_conv1d_fn_xpu_dispatch(
     In place, a time-tiled launch (long prefill chunks) computes into scratch
     and copies the whole [dim, tokens] result back into ``x``: 120 us of a 4K
     chunk at TP2 on B70, every GDN layer. Same kernel and values either way.
+    Batches whose sequences do not cover every token of ``x`` stay in place:
+    the out-of-place op leaves those columns unwritten.
     """
-    if not _has_conv1d_fwd_out():
+    if not (
+        _has_conv1d_fwd_out() and _covers_all_tokens(x, kwargs.get("seq_lens_cpu"))
+    ):
         return causal_conv1d_fn_xpu(
             x,
             weight,
@@ -207,8 +264,9 @@ class XpuGDNKernel(TritonGDNKernel):
             self._tokens(q),
             self._tokens(k),
             self._tokens(v),
-            b,
-            a,
+            # Strided views of the BA projection on the strided prefill path.
+            b.contiguous(),
+            a.contiguous(),
             kwargs["A_log"],
             kwargs["dt_bias"],
             ssm_states,

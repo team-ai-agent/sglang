@@ -302,6 +302,7 @@ elif is_cpu():
 elif is_xpu():
     from sglang.srt.layers.attention.linear.kernels.gdn_xpu import (
         causal_conv1d_fn_xpu_dispatch,
+        causal_conv1d_split_xpu,
         causal_conv1d_update_xpu_dispatch,
     )
 
@@ -1455,6 +1456,31 @@ class GDNAttnBackend(MambaAttnBackendBase):
         retained = getattr(forward_batch, "retained_recurrent_state", None)
         if retained is not None:
             has_initial_state = has_initial_state | retained
+        if is_xpu() and conv_fn is causal_conv1d_fn and not conv_kwargs:
+            # The XPU conv writes q / k / v straight into the contiguous
+            # tensors the chunk kernels take (_split_eager_qkv passes them on).
+            outs = causal_conv1d_split_xpu(
+                mixed_qkv.transpose(0, 1),
+                layer.conv_weights,
+                layer.bias,
+                (layer.q_dim, layer.k_dim, layer.v_dim),
+                conv_states=conv_states,
+                query_start_loc=self.forward_metadata.query_start_loc,
+                cache_indices=cache_indices,
+                has_initial_state=has_initial_state,
+                activation=layer.activation,
+                seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+            )
+            if outs is not None:
+                tokens = mixed_qkv.shape[0]
+                return tuple(
+                    out.view(1, tokens, heads, head_dim)
+                    for out, heads, head_dim in zip(
+                        outs,
+                        (layer.num_q_heads, layer.num_k_heads, layer.num_v_heads),
+                        (layer.head_q_dim, layer.head_k_dim, layer.head_v_dim),
+                    )
+                )
         return conv_fn(
             mixed_qkv.transpose(0, 1),
             layer.conv_weights,
@@ -1589,6 +1615,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
         return core_attn_out
 
     def _split_eager_qkv(self, layer, mixed_qkv):
+        if isinstance(mixed_qkv, tuple):
+            # Already split by the XPU prefill conv (_convolve_prefill).
+            return mixed_qkv
         return self._split_prefill_qkv(
             layer,
             mixed_qkv,
