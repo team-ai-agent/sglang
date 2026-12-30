@@ -13,15 +13,22 @@ elementwise tail runs in fp32 with one final rounding.
   ``down`` projection, a reduce with the ``silu`` epilogue, and an ``up``
   projection whose epilogue applies the gate and the branch mean, so the
   [rows, hc * hidden] gate never reaches memory.
+- ``hc_mix_prefill_xpu``, past the decode row counts: the same ``down``
+  projection (oneDNN) and ``silu``, then sgl-kernel's ``hc_mix_up_prefill``,
+  an XMX ``up`` projection with the gate and branch mean as its epilogue. It
+  also returns the combine's inject dots as partial sums from the normed
+  streams it reads anyway, so that combine need not read them again.
 - ``hc_combine_xpu``, for any row count:
   ``x + 2 * sigmoid(x_n @ W_inject^T / hc) * y`` in one kernel, optionally
   with the next stage's per-branch Gemma RMSNorm of the combined streams (what
   the next ``mix`` reads as its ``prepared_norm``).
 """
 
+import functools
 from typing import NamedTuple, Optional
 
 import torch
+import torch.nn.functional as F
 import triton
 import triton.language as tl
 
@@ -144,6 +151,7 @@ def _hc_combine_kernel(
     x_ptr,
     xn_ptr,
     wi_ptr,
+    partials_ptr,
     out_ptr,
     norm_w_ptr,
     normed_ptr,
@@ -158,18 +166,30 @@ def _hc_combine_kernel(
     BLOCK_K: tl.constexpr,
     BRANCHES_PER_PROGRAM: tl.constexpr,
     NORM: tl.constexpr,
+    PARTIAL_TILES: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     first_branch = tl.program_id(1) * BRANCHES_PER_PROGRAM
     offs_h = tl.arange(0, HC)
-    # Inject logits over the full [HC * HS] row; every program of a row
-    # computes all HC of them, in the same order.
-    dots = tl.zeros((HC,), dtype=tl.float32)
-    for k in tl.static_range(0, HC * HS, BLOCK_K):
-        offs_k = k + tl.arange(0, BLOCK_K)
-        xn = tl.load(xn_ptr + row * xn_row_stride + offs_k).to(tl.float32)
-        w = tl.load(wi_ptr + offs_h[:, None] * (HC * HS) + offs_k[None, :])
-        dots += tl.sum(w.to(tl.float32) * xn[None, :], axis=1)
+    if PARTIAL_TILES > 0:
+        # The prefill mix's [rows, PARTIAL_TILES, HC] fp32 partial inject dots.
+        offs_t = tl.arange(0, PARTIAL_TILES)
+        part = tl.load(
+            partials_ptr
+            + row * (PARTIAL_TILES * HC)
+            + offs_t[:, None] * HC
+            + offs_h[None, :]
+        )
+        dots = tl.sum(part, axis=0)
+    else:
+        # Inject logits over the full [HC * HS] row; every program of a row
+        # computes all HC of them, in the same order.
+        dots = tl.zeros((HC,), dtype=tl.float32)
+        for k in tl.static_range(0, HC * HS, BLOCK_K):
+            offs_k = k + tl.arange(0, BLOCK_K)
+            xn = tl.load(xn_ptr + row * xn_row_stride + offs_k).to(tl.float32)
+            w = tl.load(wi_ptr + offs_h[:, None] * (HC * HS) + offs_k[None, :])
+            dots += tl.sum(w.to(tl.float32) * xn[None, :], axis=1)
     logits = dots.to(out_ptr.dtype.element_ty).to(tl.float32)
     gates = 2.0 * tl.sigmoid(logits / HC)
     offs = tl.arange(0, HS)
@@ -332,6 +352,77 @@ def hc_mix_xpu(
     return out
 
 
+@functools.lru_cache(maxsize=None)
+def _has_mix_up_prefill() -> bool:
+    try:
+        import sgl_kernel  # noqa: F401
+    except ImportError:
+        return False
+    return hasattr(torch.ops.sgl_kernel, "hc_mix_up_prefill")
+
+
+def hc_mix_prefill_xpu_supported(
+    hyper_input_normed: torch.Tensor,
+    w_down: torch.Tensor,
+    w_up: torch.Tensor,
+    hc_count: int,
+    hidden_size: int,
+) -> bool:
+    lowrank = w_down.shape[0]
+    k = hc_count * hidden_size
+    return (
+        hyper_input_normed.is_xpu
+        and hyper_input_normed.dim() == 2
+        and hyper_input_normed.shape[0] > HC_MIX_XPU_MAX_ROWS
+        and hyper_input_normed.shape[1] == k
+        and hyper_input_normed.is_contiguous()
+        and hyper_input_normed.dtype == torch.bfloat16
+        and w_down.dtype == torch.bfloat16
+        and w_up.dtype == torch.bfloat16
+        and w_down.is_contiguous()
+        and w_up.is_contiguous()
+        and tuple(w_down.shape) == (lowrank, k)
+        and tuple(w_up.shape) == (k, lowrank)
+        # The kernel's block-2D loads: 64-byte aligned bases, 32-wide K steps.
+        and hyper_input_normed.data_ptr() % 64 == 0
+        and w_up.data_ptr() % 64 == 0
+        and hc_count == 4
+        and lowrank % 32 == 0
+        and hidden_size % 64 == 0
+        and _has_mix_up_prefill()
+    )
+
+
+def hc_mix_prefill_xpu(
+    hyper_input_normed: torch.Tensor,
+    w_down: torch.Tensor,
+    w_up: torch.Tensor,
+    hc_count: int,
+    hidden_size: int,
+    w_inject: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """[rows, hc * hidden] normed streams -> [rows, hidden] mixed block input,
+    and with ``w_inject`` the combine's inject dots as [rows, hidden / 16, hc]
+    fp32 partial sums (``hc_combine_xpu``'s ``inject_partials``), else None.
+
+    Rounds where the torch.compile path does: the ``down`` projection output
+    and its ``silu`` to bf16, each ``up`` dot to bf16 before the gate. B70, 4096
+    / 8192 rows: 487 / 868 us vs 678 / 1237 us for the torch.compile path.
+    """
+    d = F.silu(F.linear(hyper_input_normed, w_down) / hc_count)
+    if w_inject is not None and not (
+        w_inject.dtype == torch.bfloat16
+        and w_inject.is_contiguous()
+        and tuple(w_inject.shape) == (hc_count, hc_count * hidden_size)
+        and w_inject.data_ptr() % 64 == 0
+    ):
+        w_inject = None
+    out, partials = torch.ops.sgl_kernel.hc_mix_up_prefill(
+        d, w_up, hyper_input_normed, w_inject
+    )
+    return out, (partials if w_inject is not None else None)
+
+
 def hc_combine_xpu_supported(
     block_output: torch.Tensor,
     hyper_input: torch.Tensor,
@@ -381,9 +472,14 @@ def hc_combine_xpu(
     hidden_size: int,
     next_norm_weight: Optional[torch.Tensor] = None,
     eps: float = 1e-6,
+    inject_partials: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Combined streams, and with ``next_norm_weight`` their per-branch Gemma
-    RMSNorm (else None)."""
+    RMSNorm (else None).
+
+    ``inject_partials`` ([rows, tiles, hc] fp32, from ``hc_mix_prefill_xpu``)
+    replaces the inject dots over ``hyper_input_normed``, which then is not read:
+    at prefill row counts that read is a quarter of the kernel's traffic."""
     rows = hyper_input.shape[0]
     out = torch.empty_like(hyper_input, memory_format=torch.contiguous_format)
     norm = next_norm_weight is not None
@@ -398,11 +494,20 @@ def hc_combine_xpu(
         branches_per_program = min(2, hc_count)
     else:
         branches_per_program = hc_count
+    partial_tiles = 0
+    if inject_partials is not None:
+        partial_tiles = inject_partials.shape[1]
+        assert inject_partials.is_contiguous() and tuple(inject_partials.shape) == (
+            rows,
+            partial_tiles,
+            hc_count,
+        )
     _hc_combine_kernel[(rows, hc_count // branches_per_program)](
         block_output,
         hyper_input,
         hyper_input_normed,
         w_inject,
+        inject_partials if inject_partials is not None else out,
         out,
         next_norm_weight if norm else out,
         normed if norm else out,
@@ -417,6 +522,7 @@ def hc_combine_xpu(
         BLOCK_K=min(4096, hc_count * hidden_size),
         BRANCHES_PER_PROGRAM=branches_per_program,
         NORM=norm,
+        PARTIAL_TILES=partial_tiles,
         num_warps=16,
     )
     return out, normed

@@ -3,8 +3,8 @@
 ``GatedResidual`` takes the Triton kernels in
 ``hardware_backend/xpu/kernels/hyperconnection.py`` on XPU:
 
-- ``mix`` at decode row counts (at most ``HC_MIX_XPU_MAX_ROWS``), the
-  torch.compile path above that;
+- ``mix`` at decode row counts (at most ``HC_MIX_XPU_MAX_ROWS``), and
+  ``hc_mix_prefill_xpu`` (sgl-kernel's ``hc_mix_up_prefill``) above that;
 - ``combine``, and ``combine_and_normalize``, which also returns the next
   stage's per-branch norm for the next ``mix`` to use as ``prepared_norm``.
 
@@ -30,7 +30,7 @@ register_xpu_ci(est_time=60, suite="extra-test-1-gpu-xpu")
 DEV = "xpu"
 HC, HS, LOWRANK = 4, 2048, 256
 DECODE_ROWS = (1, 8, 16, 64, 128, 192)
-PREFILL_ROWS = (256, 1024, 4096)
+PREFILL_ROWS = (193, 256, 1000, 4096)
 
 
 def _rel_err(out: torch.Tensor, ref: torch.Tensor) -> float:
@@ -99,11 +99,21 @@ class TestXpuHyperConnectionFused(CustomTestCase):
             with self.subTest(rows=rows):
                 x, _ = self._inputs(rows)
                 xn = site.hc_norm(x)
-                with mock.patch.object(
-                    hyperconnection, "hc_mix_xpu", wraps=xpu_hc.hc_mix_xpu
-                ) as fused:
+                with (
+                    mock.patch.object(
+                        hyperconnection, "hc_mix_xpu", wraps=xpu_hc.hc_mix_xpu
+                    ) as fused,
+                    mock.patch.object(
+                        hyperconnection,
+                        "hc_mix_prefill_xpu",
+                        wraps=xpu_hc.hc_mix_prefill_xpu,
+                    ) as prefill,
+                ):
                     out, residuals = site.mix(x, prepared_norm=xn)
-                self.assertEqual(fused.called, rows <= xpu_hc.HC_MIX_XPU_MAX_ROWS)
+                decode = rows <= xpu_hc.HC_MIX_XPU_MAX_ROWS
+                self.assertEqual(fused.called, decode)
+                if xpu_hc._has_mix_up_prefill():
+                    self.assertEqual(prefill.called, not decode)
                 self.assertIs(residuals[1], xn)
                 self.assertEqual(out.dtype, torch.bfloat16)
                 self.assertEqual(tuple(out.shape), (rows, HS))
@@ -196,7 +206,8 @@ class TestXpuHyperConnectionFused(CustomTestCase):
     @torch.no_grad()
     def test_graph_replay_is_deterministic(self):
         site, nxt = self.sites
-        for rows in (8, 128):
+        # 256 rows: the prefill mix (sgl-kernel op) inside a graph.
+        for rows in (8, 128, 256):
             with self.subTest(rows=rows):
                 x, y = self._inputs(rows)
 
@@ -220,6 +231,79 @@ class TestXpuHyperConnectionFused(CustomTestCase):
                     for a, b in zip(captured, eager):
                         torch.testing.assert_close(a, b, atol=0, rtol=0)
 
+    @torch.no_grad()
+    def test_mix_prefill_tracks_compiled_path(self):
+        if not xpu_hc._has_mix_up_prefill():
+            self.skipTest("sgl_kernel without hc_mix_up_prefill")
+        site = self.sites[1]
+        w_down = site.input_mix_weight_down.weight
+        w_up = site.input_mix_weight_up.weight
+        w_inject = site.block_inject_weight.weight
+        for rows in (193, 517, 2048, 8192):
+            with self.subTest(rows=rows):
+                x, _ = self._inputs(rows)
+                xn = site.hc_norm(x)
+                out, partials = xpu_hc.hc_mix_prefill_xpu(
+                    xn, w_down, w_up, HC, HS, w_inject
+                )
+                compiled = self._compiled_mix(site, xn).to(torch.bfloat16)
+                # Same roundings as the compiled path: only the up dots'
+                # accumulation order and the exp differ, so almost all
+                # outputs are bitwise equal and the rest are within bf16 noise.
+                differ = (out != compiled).float().mean().item()
+                self.assertLess(differ, 1e-3)
+                self.assertLess(_rel_err(out, compiled.float()), 4e-3)
+                # The partials sum to the inject dots.
+                self.assertEqual(tuple(partials.shape), (rows, HS // 16, HC))
+                torch.testing.assert_close(
+                    partials.sum(1),
+                    xn.float() @ w_inject.float().t(),
+                    atol=2e-3,
+                    rtol=1e-4,
+                )
+                # Rows of a tile past the end are neither read nor written. The
+                # op alone, on one d: oneDNN's down GEMM picks its kernel by M
+                # and is not run-to-run deterministic at every M (517 here).
+                d = F.silu(F.linear(xn, w_down) / HC)
+                full = torch.ops.sgl_kernel.hc_mix_up_prefill(d, w_up, xn, w_inject)
+                head = torch.ops.sgl_kernel.hc_mix_up_prefill(
+                    d[:-1], w_up, xn[:-1], w_inject
+                )
+                for a, b in zip(head, full):
+                    torch.testing.assert_close(a, b[:-1], atol=0, rtol=0)
+
+    @torch.no_grad()
+    def test_combine_from_prefill_partials(self):
+        if not xpu_hc._has_mix_up_prefill():
+            self.skipTest("sgl_kernel without hc_mix_up_prefill")
+        site, nxt = self.sites
+        for rows in PREFILL_ROWS:
+            with self.subTest(rows=rows):
+                x, y = self._inputs(rows)
+                _, residuals = site.mix(x)
+                self.assertIsInstance(residuals[2], hyperconnection._XpuInjectPartials)
+                xn = residuals[1]
+                from_xn = (x, xn, None)
+                out = site.combine(y, residuals)
+                ref = site.combine(y, from_xn)
+                # The inject dots differ only in their fp32 summation order.
+                torch.testing.assert_close(out, ref, atol=6e-2, rtol=1.6e-2)
+                self.assertGreater((out == ref).float().mean().item(), 0.999)
+                self.assertLess(_rel_err(out, self._ref_combine(site, y, x, xn)), 8e-3)
+                combined, normed = site.combine_and_normalize(y, residuals, nxt.hc_norm)
+                torch.testing.assert_close(combined, out, atol=0, rtol=0)
+                ref_c, ref_n = site.combine_and_normalize(y, from_xn, nxt.hc_norm)
+                self.assertGreater((normed == ref_n).float().mean().item(), 0.999)
+                # Row slices (attention-TP scatter) keep the partials aligned.
+                parts = residuals[2].tensor_split(2)
+                tail = (x.tensor_split(2)[1], xn.tensor_split(2)[1], parts[1])
+                torch.testing.assert_close(
+                    site.combine(y.tensor_split(2)[1], tail),
+                    out.tensor_split(2)[1],
+                    atol=0,
+                    rtol=0,
+                )
+
     def test_unsupported_shapes_fall_back(self):
         w_down = torch.empty(LOWRANK, HC * HS, device=DEV, dtype=torch.bfloat16)
         w_up = torch.empty(HC * HS, LOWRANK, device=DEV, dtype=torch.bfloat16)
@@ -233,6 +317,20 @@ class TestXpuHyperConnectionFused(CustomTestCase):
         self.assertFalse(
             xpu_hc.hc_mix_xpu_supported(
                 xn.new_empty(rows, HC * HS), w_down, w_up, HC, HS
+            )
+        )
+        self.assertFalse(xpu_hc.hc_mix_prefill_xpu_supported(xn, w_down, w_up, HC, HS))
+        xp = xn.new_empty(rows, HC * HS)
+        self.assertEqual(
+            xpu_hc.hc_mix_prefill_xpu_supported(xp, w_down, w_up, HC, HS),
+            xpu_hc._has_mix_up_prefill(),
+        )
+        self.assertFalse(
+            xpu_hc.hc_mix_prefill_xpu_supported(xp.float(), w_down, w_up, HC, HS)
+        )
+        self.assertFalse(
+            xpu_hc.hc_mix_prefill_xpu_supported(
+                xn.new_empty(rows, 2 * HC * HS)[:, : HC * HS], w_down, w_up, HC, HS
             )
         )
         y = torch.empty(8, HS, device=DEV, dtype=torch.bfloat16)

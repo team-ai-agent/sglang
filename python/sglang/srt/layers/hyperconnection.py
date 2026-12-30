@@ -36,6 +36,8 @@ if _is_xpu:
     from sglang.srt.hardware_backend.xpu.kernels.hyperconnection import (
         hc_combine_xpu,
         hc_combine_xpu_supported,
+        hc_mix_prefill_xpu,
+        hc_mix_prefill_xpu_supported,
         hc_mix_xpu,
         hc_mix_xpu_supported,
     )
@@ -55,6 +57,17 @@ class _SM120Gate(NamedTuple):
     def tensor_split(self, sections: int) -> list["_SM120Gate"]:
         """Row slices that follow the residual through attention-TP scatter."""
         return [_SM120Gate(dots) for dots in self.dots.tensor_split(sections)]
+
+
+class _XpuInjectPartials(NamedTuple):
+    """This stage's inject dots as [rows, tiles, hc_count] fp32 partial sums,
+    from the XPU prefill mix (``hc_mix_prefill_xpu``) for its combine."""
+
+    partials: torch.Tensor
+
+    def tensor_split(self, sections: int) -> list["_XpuInjectPartials"]:
+        """Row slices that follow the residual through attention-TP scatter."""
+        return [_XpuInjectPartials(p) for p in self.partials.tensor_split(sections)]
 
 
 def _apply_sm120_gate(
@@ -488,6 +501,7 @@ class GatedResidual(nn.Module):
         None makes ``mix`` compute whichever one its path needs.
         """
         assert hyper_input.shape[-1] == self.hc_count * self.hidden_size
+        xpu_inject = None
         if hyper_input.shape[0] == 0:
             mixed_input = hyper_input.new_empty(
                 (*hyper_input.shape[:-1], self.hidden_size), dtype=self.params_dtype
@@ -662,6 +676,29 @@ class GatedResidual(nn.Module):
                 self.hc_count,
                 self.hidden_size,
             )
+        elif (
+            _is_xpu
+            and not is_batch_invariant_mode_enabled()
+            and hc_mix_prefill_xpu_supported(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+                self.hc_count,
+                self.hidden_size,
+            )
+        ):
+            mixed_input, xpu_inject = hc_mix_prefill_xpu(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+                self.hc_count,
+                self.hidden_size,
+                (
+                    self.block_inject_weight.weight
+                    if self.block_inject_weight is not None
+                    else None
+                ),
+            )
         else:
             mixed_input = self._mix_compute(
                 hyper_input_normed,
@@ -671,6 +708,8 @@ class GatedResidual(nn.Module):
                 self.hidden_size,
             ).to(self.params_dtype)
         partials = None
+        if xpu_inject is not None:
+            partials = _XpuInjectPartials(xpu_inject)
         stream = self._gate_stream
         if (
             stream is not None
@@ -702,6 +741,10 @@ class GatedResidual(nn.Module):
         Pass ``next_norm`` only when no PLE or other update touches the residual first.
         """
         hyper_input, _, partials = residuals
+        xpu_inject = None
+        if isinstance(partials, _XpuInjectPartials):
+            xpu_inject, partials = partials.partials, None
+            residuals = (hyper_input, residuals[1], None)
         # Fused mix: partials are [M, HC] inject logits; SM100: [M, 8, 4] gate partials.
         # This check tells them apart only because ROCm never sets _gate_stream.
         if self._fused_hc_ok and partials is not None:
@@ -764,6 +807,7 @@ class GatedResidual(nn.Module):
                 self.hidden_size,
                 next_norm.weight,
                 next_norm.variance_epsilon,
+                inject_partials=xpu_inject,
             )
         if (
             _is_hip
@@ -793,6 +837,9 @@ class GatedResidual(nn.Module):
         residuals: tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
     ) -> torch.Tensor:
         hyper_input, hyper_input_normed, partials = residuals
+        xpu_inject = None
+        if isinstance(partials, _XpuInjectPartials):
+            xpu_inject, partials = partials.partials, None
         if self._fused_hc_ok and partials is not None:
             from sglang.kernels.ops.gemm.hc_fused_flydsl import hc_apply_inject
 
@@ -872,6 +919,7 @@ class GatedResidual(nn.Module):
                 self.block_inject_weight.weight,
                 self.hc_count,
                 self.hidden_size,
+                inject_partials=xpu_inject,
             )[0]
 
         updated_residuals = self._combine_compute(
