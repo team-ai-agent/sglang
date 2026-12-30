@@ -2078,6 +2078,9 @@ class Envs:
     SGLANG_XPU_SYMM_MEM_COMM = EnvBool(True)
     SGLANG_XPU_SYMM_MEM_ALLREDUCE_MAX_SIZE_KB = EnvInt(1024)
     SGLANG_XPU_SYMM_MEM_ALLGATHER_MAX_SIZE_KB = EnvInt(16384)
+    # Outside graph capture the one-shot all-gather only pays off for small
+    # inputs; larger eager gathers (prefill rows) take oneCCL's ring.
+    SGLANG_XPU_SYMM_MEM_ALLGATHER_EAGER_MAX_SIZE_KB = EnvInt(256)
     # XPU: GiB of the card torch's allocator leaves to the driver, oneCCL and kernel
     # scratch after startup (0: no cap). See hardware_backend/xpu/memory.py.
     SGLANG_XPU_RUNTIME_RESERVE_GB = EnvFloat(1.0)

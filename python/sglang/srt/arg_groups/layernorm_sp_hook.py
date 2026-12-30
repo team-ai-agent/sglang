@@ -45,6 +45,7 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
         speculative_algorithm=cfg.speculative_algorithm,
         enable_megamoe_for_layernorm_sp=use_megamoe,
         enable_attn_tp_input_scattered=cfg.enable_attn_tp_input_scattered,
+        device=cfg.device,
     )
     if architectures and architectures[0] in ("MuseSparkForConditionalGeneration",):
         from sglang.srt.environ import envs
@@ -163,6 +164,7 @@ def validate_layernorm_sp(
     moe_runner_backend: str = "auto",
     enable_megamoe_for_layernorm_sp: bool = False,
     enable_attn_tp_input_scattered: bool = False,
+    device: Optional[str] = None,
 ) -> None:
     """Fail loud for unsupported / incompatible configs. Callers gate on the flag."""
     from sglang.srt.layers.layernorm_sp import (
@@ -183,11 +185,14 @@ def validate_layernorm_sp(
             "--enable-layernorm-sp requires tp_size > 1: there is no sequence to "
             "shard across a single TP rank."
         )
-    if architecture and architecture.startswith("Qwen4Exp"):
-        if ep_size != tp_size:
+    is_qwen4_exp = architecture is not None and architecture.startswith("Qwen4Exp")
+    if is_qwen4_exp:
+        # XPU runs the tensor-parallel MoE on the gathered rows and
+        # reduce-scatters its partial sums.
+        if ep_size != tp_size and not (device == "xpu" and ep_size == 1):
             raise ValueError(
-                "--enable-layernorm-sp requires ep_size == tp_size for Qwen4Exp; "
-                f"got ep_size={ep_size}, tp_size={tp_size}."
+                "--enable-layernorm-sp requires ep_size == tp_size for Qwen4Exp "
+                f"(or ep_size 1 on XPU); got ep_size={ep_size}, tp_size={tp_size}."
             )
         if attn_cp_size != 1:
             raise ValueError(
@@ -244,17 +249,19 @@ def validate_layernorm_sp(
             "attention spans data-parallel groups holding different sequences."
         )
     gathers_aux_hidden_states = (
-        is_muse_spark_architecture(architecture) and speculative_algorithm == "DFLASH"
-    ) or (
-        architecture in KIMI_K3_SP_ARCHITECTURES
-        and speculative_algorithm in ("DFLASH", "DSPARK")
+        (is_muse_spark_architecture(architecture) and speculative_algorithm == "DFLASH")
+        or (
+            architecture in KIMI_K3_SP_ARCHITECTURES
+            and speculative_algorithm in ("DFLASH", "DSPARK")
+        )
+        or (is_qwen4_exp and device == "xpu" and speculative_algorithm == "DFLASH")
     )
     if speculative_algorithm is not None and not gathers_aux_hidden_states:
         raise ValueError(
             "--enable-layernorm-sp supports speculative decoding only with "
-            "Muse Spark DFLASH and Kimi-K3 DFLASH / DSPARK: other "
-            "models/algorithms do not gather the sequence-sharded auxiliary "
-            "hidden states."
+            "Muse Spark DFLASH, Kimi-K3 DFLASH / DSPARK and Qwen4Exp DFLASH on "
+            "XPU: other models/algorithms do not gather the sequence-sharded "
+            "auxiliary hidden states."
         )
     if pp_size > 1:
         raise ValueError(

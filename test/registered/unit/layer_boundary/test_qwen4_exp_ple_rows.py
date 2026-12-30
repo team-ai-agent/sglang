@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.srt.layers import layernorm_sp
+from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.models.qwen4_exp import (
     Qwen4ExpPLELayer,
     Qwen4ExpVLModel,
@@ -67,7 +68,7 @@ class TestQwen4ExpPleSequenceParallelRows(CustomTestCase):
             patch(
                 "sglang.srt.models.qwen4_exp.layernorm_sp.runs_sp",
                 return_value=True,
-            ),
+            ) as runs_sp,
         ):
             output = layer(
                 torch.ones(local_rows, 1),
@@ -85,6 +86,8 @@ class TestQwen4ExpPleSequenceParallelRows(CustomTestCase):
         expected = layernorm_sp.shard_token_rows(full, group=group)
         torch.testing.assert_close(layer.key_proj.call_args.args[0], expected)
         self.assertEqual(output.shape, (local_rows, 1))
+        # The SP decision sees the pass's token count, as the entry scatter did.
+        self.assertEqual(runs_sp.call_args.args[1], physical_tokens)
 
     def test_returned_hc_hidden_states_gather_all_tp4_rows(self):
         local_hc = torch.arange(2, dtype=torch.float32).unsqueeze(-1)
@@ -93,7 +96,7 @@ class TestQwen4ExpPleSequenceParallelRows(CustomTestCase):
             capture_hidden_mode=SimpleNamespace(need_capture=lambda: True),
         )
         with (
-            patch.object(layernorm_sp, "runs_sp", return_value=True),
+            patch.object(layernorm_sp, "runs_sp", return_value=True) as runs_sp,
             patch.object(
                 layernorm_sp,
                 "get_parallel",
@@ -105,6 +108,42 @@ class TestQwen4ExpPleSequenceParallelRows(CustomTestCase):
             )
 
         torch.testing.assert_close(hidden_states, local_hc.repeat(4, 1))
+        runs_sp.assert_called_once_with(forward_batch.forward_mode, 8)
+
+    def test_dflash_taps_gather_all_tp4_rows_without_padding(self):
+        # 7 tokens pad to 8 over TP4: each rank holds 2 rows of every tap.
+        taps = AuxHiddenStateList(
+            [
+                torch.arange(2, dtype=torch.float32).unsqueeze(-1) + 10 * i
+                for i in (0, 1)
+            ]
+        )
+        forward_batch = SimpleNamespace(forward_mode=object())
+        with (
+            patch.object(layernorm_sp, "runs_sp", return_value=True) as runs_sp,
+            patch.object(
+                layernorm_sp,
+                "get_parallel",
+                return_value=SimpleNamespace(tp_group=_FakeTPGroup()),
+            ),
+        ):
+            gathered = Qwen4ExpVLModel._gathered_aux_hidden_states(
+                taps, torch.arange(7), forward_batch
+            )
+
+        runs_sp.assert_called_once_with(forward_batch.forward_mode, 7)
+        self.assertIsInstance(gathered, AuxHiddenStateList)
+        self.assertEqual(len(gathered), 2)
+        for tap, full in zip(taps, gathered):
+            torch.testing.assert_close(full, tap.repeat(4, 1)[:7])
+
+    def test_dflash_taps_pass_through_outside_sp(self):
+        taps = AuxHiddenStateList([torch.ones(3, 1)])
+        with patch.object(layernorm_sp, "runs_sp", return_value=False):
+            gathered = Qwen4ExpVLModel._gathered_aux_hidden_states(
+                taps, torch.arange(3), SimpleNamespace(forward_mode=object())
+            )
+        self.assertIs(gathered, taps)
 
 
 if __name__ == "__main__":

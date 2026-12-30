@@ -1803,7 +1803,9 @@ class Qwen4ExpPLELayer(nn.Module):
         forward_batch: ForwardBatch,
         batch: _PLEBatch,
     ) -> torch.Tensor:
-        sp_active = layernorm_sp.runs_sp(_get_ple_forward_mode(forward_batch))
+        sp_active = layernorm_sp.runs_sp(
+            _get_ple_forward_mode(forward_batch), batch.physical_tokens
+        )
         hidden_rows = hidden_states.shape[0] if sp_active else batch.processed_tokens
         hidden_states = hidden_states[:hidden_rows]
         if self._prefetch_state is not None:
@@ -2810,7 +2812,7 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
         input_ids: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> Optional[torch.Tensor]:
-        if not layernorm_sp.runs_sp(forward_batch.forward_mode):
+        if not layernorm_sp.runs_sp(forward_batch.forward_mode, input_ids.shape[0]):
             return hidden_states
         capture = forward_batch.capture_hidden_mode
         if capture is None or not capture.need_capture():
@@ -2818,6 +2820,24 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
         return layernorm_sp.sp_exit_gather(
             hidden_states,
             num_tokens=input_ids.shape[0],
+        )
+
+    @staticmethod
+    def _gathered_aux_hidden_states(
+        aux_hidden_states: AuxHiddenStateList,
+        input_ids: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> AuxHiddenStateList:
+        """The drafter reads every prompt row in token order: gather the
+        sequence-sharded taps of an SP pass and drop the entry-scatter padding."""
+        num_tokens = input_ids.shape[0]
+        if not aux_hidden_states or not layernorm_sp.runs_sp(
+            forward_batch.forward_mode, num_tokens
+        ):
+            return aux_hidden_states
+        return AuxHiddenStateList(
+            layernorm_sp.sp_exit_gather(tap, num_tokens=num_tokens)
+            for tap in aux_hidden_states
         )
 
     @torch.no_grad()
@@ -2844,6 +2864,9 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
         if isinstance(model_output, PPProxyTensors):
             return model_output
         hidden_states, hc_hidden_states, aux_hidden_states = model_output
+        aux_hidden_states = self._gathered_aux_hidden_states(
+            aux_hidden_states, input_ids, forward_batch
+        )
         if hc_hidden_states is not None:
             hc_hidden_states = self._captured_hc_hidden_states(
                 hc_hidden_states,

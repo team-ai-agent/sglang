@@ -186,6 +186,29 @@ class TestLayerNormSPValidation(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "speculative"):
             validate_layernorm_sp(**{**self.VALID, "speculative_algorithm": "EAGLE3"})
 
+    def test_qwen4_exp_tensor_parallel_moe_only_on_xpu(self):
+        qwen4 = {**self.VALID, "architecture": "Qwen4ExpForConditionalGeneration"}
+        validate_layernorm_sp(**qwen4)  # ep_size == tp_size: must not raise
+        validate_layernorm_sp(**{**qwen4, "ep_size": 1, "device": "xpu"})
+        with self.assertRaisesRegex(ValueError, "ep_size == tp_size"):
+            validate_layernorm_sp(**{**qwen4, "ep_size": 1, "device": "cuda"})
+        with self.assertRaisesRegex(ValueError, "ep_size == tp_size"):
+            validate_layernorm_sp(**{**qwen4, "tp_size": 4, "device": "xpu"})
+
+    def test_qwen4_exp_dflash_only_on_xpu(self):
+        qwen4 = {
+            **self.VALID,
+            "architecture": "Qwen4ExpForConditionalGeneration",
+            "speculative_algorithm": "DFLASH",
+        }
+        validate_layernorm_sp(**{**qwen4, "device": "xpu"})  # must not raise
+        with self.assertRaisesRegex(ValueError, "speculative"):
+            validate_layernorm_sp(**{**qwen4, "device": "cuda"})
+        with self.assertRaisesRegex(ValueError, "speculative"):
+            validate_layernorm_sp(
+                **{**qwen4, "device": "xpu", "speculative_algorithm": "EAGLE3"}
+            )
+
     def test_rejects_pipeline_parallelism(self):
         with self.assertRaisesRegex(ValueError, "pipeline"):
             validate_layernorm_sp(**{**self.VALID, "pp_size": 2})

@@ -55,6 +55,9 @@ class XpuCommunicator:
         self.group = group
         self.world_size = dist.get_world_size(self.group)
         self.symm_mem_comm = None
+        self.eager_all_gather_max_bytes = (
+            envs.SGLANG_XPU_SYMM_MEM_ALLGATHER_EAGER_MAX_SIZE_KB.get() * 1024
+        )
         if device is not None and envs.SGLANG_XPU_SYMM_MEM_COMM.get():
             self.symm_mem_comm = self._init_symm_mem_comm(device)
 
@@ -102,6 +105,13 @@ class XpuCommunicator:
         """Graph-capturable all-gather; False if the caller must fall back."""
         comm = self.symm_mem_comm
         if comm is None or not comm.should_all_gather(output, input_):
+            return False
+        # Every rank sees the same size and capture state, so all take the
+        # same path. Eager, oneCCL's ring is 2.4x faster for 8 MiB inputs.
+        if (
+            input_.numel() * input_.element_size() > self.eager_all_gather_max_bytes
+            and not torch.xpu.is_current_stream_capturing()
+        ):
             return False
         comm.all_gather_into_tensor(output, input_)
         return True
