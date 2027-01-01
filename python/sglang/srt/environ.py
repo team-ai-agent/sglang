@@ -1382,6 +1382,12 @@ class Envs:
     SGLANG_ROCM_USE_MULTI_STREAM = EnvBool(False)
     SGLANG_ROCM_SMALLM_MOE = EnvBool(True)
     SGLANG_ROCM_SMALLM_FP8_BS = EnvBool(True)
+    # Experimental XPU paths. Keep the existing dispatcher by default.
+    SGLANG_XPU_RECURRENT_KDA = EnvBool(False)
+    SGLANG_XPU_WIDE_ROUTER = EnvBool(False)
+    SGLANG_XPU_MXFP4_CACHE_SCALES = EnvBool(False)
+    SGLANG_XPU_MXFP4_TILE_ROWS = EnvInt(0)
+
     # Fused Kimi-K3 KDA decode kernel: "gfx950" (SGLang HIP) or "aiter" (FlyDSL);
     # any other value keeps the unfused KDA decode.
     SGLANG_USE_HIP_K3_KDA_FUSED_BACKEND = EnvStr("gfx950")

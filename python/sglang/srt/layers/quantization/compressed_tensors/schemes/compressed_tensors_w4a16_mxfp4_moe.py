@@ -134,6 +134,10 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
         self._drop_input_global_scales(layer)
 
         if _is_xpu:
+            if self.moe_runner_config.activation == "situ":
+                from sglang.srt.hardware_backend.xpu.gated_moe import prepare_scales
+
+                prepare_scales(layer)
             return
 
         from sglang.srt.layers.quantization.marlin_utils_fp4 import (
@@ -193,6 +197,20 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
             topk_weights, topk_ids = route_dropped_experts_to_local(
                 topk_weights=topk_weights, topk_ids=topk_ids
             )
+            if self.moe_runner_config.activation == "situ":
+                from sglang.srt.hardware_backend.xpu.gated_moe import situ_experts
+
+                return StandardCombineInput(
+                    hidden_states=situ_experts(
+                        layer,
+                        self.moe_runner_config,
+                        dispatch_output.hidden_states,
+                        topk_weights,
+                        topk_ids,
+                        layer.w13_weight_packed,
+                        layer.w2_weight_packed,
+                    )
+                )
             gate_up = layer.w13_weight_packed
             down = layer.w2_weight_packed
             if is_xe3_arch():

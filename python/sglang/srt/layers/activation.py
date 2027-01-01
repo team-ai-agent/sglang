@@ -225,6 +225,15 @@ class SituAndMul(BaseFusedOp):
 
         return situ_and_mul(x, None, self.beta, self.linear_beta)
 
+    def forward_xpu(self, x: torch.Tensor) -> torch.Tensor:
+        try:
+            from sgl_kernel.gated_moe import situ_and_mul
+        except ModuleNotFoundError as exc:
+            if exc.name != "sgl_kernel.gated_moe":
+                raise
+            return self.forward_native(x)
+        return situ_and_mul(x, self.beta, self.linear_beta)
+
     def forward_npu(self, x: torch.Tensor) -> torch.Tensor:
         from sgl_kernel_npu.operators.activation import situ_and_mul
 
