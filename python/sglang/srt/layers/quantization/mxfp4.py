@@ -1495,6 +1495,10 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                     )
             return
         elif _is_xpu:
+            if self.moe_runner_config.activation == "situ":
+                from sglang.srt.hardware_backend.xpu.gated_moe import prepare_scales
+
+                prepare_scales(layer)
             # sgl-kernel-xpu's W4A16 grouped GEMM consumes the checkpoint MXFP4
             # layout as-is: packed e2m1 [E, N, K/2] uint8 plus N-outer ue8m0
             # scales [E, N, K/32] uint8, with GPT-OSS's interleaved
@@ -2297,6 +2301,20 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 topk_ids=topk_ids,
                 moe_runner_config=moe_runner_config,
             )
+            if moe_runner_config.activation == "situ":
+                from sglang.srt.hardware_backend.xpu.gated_moe import situ_experts
+
+                return StandardCombineInput(
+                    hidden_states=situ_experts(
+                        layer,
+                        moe_runner_config,
+                        x,
+                        topk_weights,
+                        topk_ids,
+                        layer.w13_weight,
+                        layer.w2_weight,
+                    )
+                )
             output = sgl_fused_experts(
                 x,
                 layer.w13_weight,

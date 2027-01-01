@@ -167,7 +167,14 @@ from sglang.srt.runtime_context import (
     should_skip_vision_tower,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip, is_npu, is_sail
+from sglang.srt.utils import (
+    is_cuda,
+    is_gfx95_supported,
+    is_hip,
+    is_npu,
+    is_sail,
+    is_xpu,
+)
 from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import BumpAllocator, LazyValue, get_bool_env_var
 from sglang.srt.utils.log_utils import print_warning_once, rank0_log
@@ -3804,8 +3811,10 @@ class KimiK3LinearModel(nn.Module):
         #   [1] DeepseekV2AttentionMLA base internals (forwarded; unused by K3)
         #   [2] MLA output-gate GEMM, overlaps the attention core
         #   [3] MegaMoE shared-expert AG / MLP / RS
-        # Disable on HIP code path.
-        self.alt_streams = None if _is_hip else [torch.cuda.Stream() for _ in range(4)]
+        # HIP and XPU use the single-stream path.
+        self.alt_streams = (
+            None if _is_hip or is_xpu() else [torch.cuda.Stream() for _ in range(4)]
+        )
 
         # The attention-residual bank of one forward, which every layer's
         # stage boundaries read.

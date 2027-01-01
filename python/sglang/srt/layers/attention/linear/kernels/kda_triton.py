@@ -2,6 +2,7 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
 )
@@ -15,6 +16,7 @@ from sglang.srt.utils import (
 )
 
 _is_hip = is_hip()
+_is_xpu = is_xpu()
 if _is_hip:
     from sglang.kernels.ops.attention.linear import kda_gfx950_prefill
 
@@ -160,6 +162,29 @@ class TritonKDAKernel(LinearAttnKernelBase):
         lower_bound: Optional[float] = None,
         **kwargs,
     ) -> torch.Tensor:
+        if (
+            _is_xpu
+            and envs.SGLANG_XPU_RECURRENT_KDA.get()
+            and cache_indices is not None
+            and q.shape[1] == cache_indices.numel()
+        ):
+            from sglang.srt.hardware_backend.xpu.kda import try_recurrent
+
+            out = try_recurrent(
+                q,
+                k,
+                v,
+                a,
+                b,
+                ssm_states,
+                cache_indices,
+                query_start_loc,
+                A_log,
+                dt_bias,
+                lower_bound,
+            )
+            if out is not None:
+                return out
         return fused_sigmoid_gating_delta_rule_update(
             A_log=A_log,
             dt_bias=dt_bias,
@@ -276,6 +301,40 @@ class TritonKDAKernel(LinearAttnKernelBase):
         return_intermediate_states: bool = False,
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if (
+            _is_xpu
+            and envs.SGLANG_XPU_RECURRENT_KDA.get()
+            and beta_is_raw
+            and not return_intermediate_states
+            and q.shape[1] <= 128
+            and kwargs.get("extend_seq_lens_cpu") == [q.shape[1]]
+            and not kwargs.get("is_spec_decode")
+            and kwargs.get("track_state") is None
+            and kwargs.get("track_ssm_h_src") is None
+            and kwargs.get("track_chunk_idx") is None
+            and kwargs.get("state_checkpoint_cu_starts") is None
+            and not kwargs.get("num_state_checkpoints")
+            and kwargs.get("state_checkpoint_indices") is None
+            and cache_indices is not None
+            and cache_indices.numel() == 1
+        ):
+            from sglang.srt.hardware_backend.xpu.kda import try_recurrent
+
+            out = try_recurrent(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                ssm_states,
+                cache_indices,
+                query_start_loc,
+                A_log,
+                dt_bias,
+                lower_bound,
+            )
+            if out is not None:
+                return out
         if _is_hip:
             out = kda_gfx950_prefill.extend(
                 q,
