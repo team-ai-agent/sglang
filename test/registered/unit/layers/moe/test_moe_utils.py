@@ -88,6 +88,55 @@ class TestRouteDroppedExpertsToLocal(CustomTestCase):
         self.assertFalse(bool((ids_pad < 0).any()))
         self.assertTrue(bool((w_pad[topk_ids < 0] == 0).all()))
 
+    def test_xpu_mxfp4_moe_remaps_only_when_ids_can_be_dropped(self) -> None:
+        from sglang.srt.layers.moe import token_dispatcher  # noqa: F401
+        from sglang.srt.layers.quantization.compressed_tensors.schemes import (
+            compressed_tensors_w4a16_mxfp4_moe as mxfp4_moe,
+        )
+
+        topk_ids = torch.tensor([[3, -1], [1, 4]], dtype=torch.int32)
+        topk_weights = torch.tensor([[0.5, 0.3], [0.6, 0.4]], dtype=torch.float32)
+        scheme = object.__new__(mxfp4_moe.CompressedTensorsW4A16Mxfp4MoE)
+        scheme.moe_runner_config = MoeRunnerConfig(layer=SimpleNamespace(moe_ep_size=1))
+        layer = SimpleNamespace(
+            w13_weight_packed=None,
+            w2_weight_packed=None,
+            w13_weight_scale=None,
+            w2_weight_scale=None,
+        )
+        dispatch_output = SimpleNamespace(
+            hidden_states=torch.zeros(2, 4),
+            topk_output=(topk_weights, topk_ids, None),
+        )
+        fused_experts = unittest.mock.MagicMock(return_value=torch.zeros(2, 4))
+        fake_sgl_kernel = SimpleNamespace(
+            fused_experts=fused_experts, is_xe3_arch=lambda: False
+        )
+        with (
+            unittest.mock.patch.object(mxfp4_moe, "_is_xpu", True),
+            unittest.mock.patch.dict("sys.modules", {"sgl_kernel": fake_sgl_kernel}),
+        ):
+            # EP1 without a padded-row bound: the router wrote no -1, so no remap.
+            scheme.apply_weights(layer, dispatch_output)
+            args = fused_experts.call_args.args
+            self.assertIs(args[3], topk_weights)
+            self.assertIs(args[4], topk_ids)
+
+            pad_bound = torch.tensor(1, dtype=torch.int32)
+            ctx = ForwardContext(
+                attn_backend=None,  # type: ignore[arg-type]
+                moe_num_token_non_padded=lambda: pad_bound,
+            )
+            with forward_context(ctx):
+                scheme.apply_weights(layer, dispatch_output)
+            args = fused_experts.call_args.args
+            self.assertTrue(
+                torch.equal(args[4], torch.tensor([[3, 0], [1, 4]], dtype=torch.int32))
+            )
+            self.assertTrue(
+                torch.equal(args[3], torch.tensor([[0.5, 0.0], [0.6, 0.4]]))
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

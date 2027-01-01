@@ -190,8 +190,12 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
             from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
 
             topk_weights, topk_ids, _ = dispatch_output.topk_output
+            # With the runner config the remap is skipped when no -1 id can exist
+            # (no EP, no padded-row bound): 3 tiny launches per MoE layer.
             topk_weights, topk_ids = route_dropped_experts_to_local(
-                topk_weights=topk_weights, topk_ids=topk_ids
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                moe_runner_config=self.moe_runner_config,
             )
             gate_up = layer.w13_weight_packed
             down = layer.w2_weight_packed
