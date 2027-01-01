@@ -2073,8 +2073,9 @@ class Envs:
     SGLANG_ENABLE_PCIE_IPC_ALLREDUCE = EnvBool(False)
     SGLANG_PCIE_IPC_MAX_NUMEL = EnvInt(0)
     # XPU: graph-capturable one-shot all-reduce / all-gather over torch symmetric
-    # memory for tensors up to the size limits below (oneCCL otherwise). The
-    # all-gather limit is per-rank input bytes and covers decode logits.
+    # memory for tensors up to the size limits below (oneCCL otherwise). Inside
+    # XPU graph capture, where oneCCL calls are not recorded, larger tensors run
+    # in pieces of these sizes. The all-gather limit is per-rank input bytes.
     SGLANG_XPU_SYMM_MEM_COMM = EnvBool(True)
     SGLANG_XPU_SYMM_MEM_ALLREDUCE_MAX_SIZE_KB = EnvInt(1024)
     SGLANG_XPU_SYMM_MEM_ALLGATHER_MAX_SIZE_KB = EnvInt(16384)

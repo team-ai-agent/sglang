@@ -34,6 +34,7 @@ def _ll_collective_kernel(
     inp_ptr,  # int32 view of the local input
     out_ptr,  # int32 view of the output
     n_words,  # 32-bit words per rank
+    out_stride,  # gather: 32-bit words between two ranks' blocks of the output
     buf_ptrs_ptr,  # int64[world]: base address of each rank's symmetric buffer
     epoch_ptr,  # int32[max_blocks]: per-program epoch (local)
     slot_words,
@@ -80,7 +81,7 @@ def _ll_collective_kernel(
             v = tl.load(src, mask=mask, other=0, cache_modifier=".cv", volatile=True)
             wr = (v & 0xFFFFFFFF).to(tl.int32)
         if GATHER:
-            tl.store(out_ptr + r * n_words + offs, wr, mask=mask)
+            tl.store(out_ptr + r * out_stride + offs, wr, mask=mask)
         elif IS_BF16:
             acc_lo += (wr << 16).to(tl.float32, bitcast=True)
             acc_hi += (wr & -65536).to(tl.float32, bitcast=True)
@@ -164,7 +165,14 @@ def _as_i64(ptrs):
 
 
 class XpuSymmMemComm:
-    """One-shot LL all-reduce / all-gather for small tensors on XPU."""
+    """One-shot LL all-reduce / all-gather for small tensors on XPU.
+
+    ``should_all_reduce`` / ``should_all_gather`` take tensors up to the
+    one-shot size limits. ``can_all_reduce`` / ``can_all_gather`` drop the size
+    limit: larger tensors run as a sequence of one-shot collectives over
+    pieces that fit the slots, which is what XPU graph capture needs (oneCCL
+    calls are not recorded into the graph and replay stale data).
+    """
 
     # 2 words per lane at 4 warps was fastest on B70 (PCIe P2P): ~6.4 us for an
     # 8x2048 bf16 all-reduce and ~7.9 us for 16x2048 inside an XPU graph.
@@ -221,16 +229,22 @@ class XpuSymmMemComm:
         torch.xpu.synchronize(device)
         dist.barrier(group=group)
 
-    def should_all_reduce(self, t: torch.Tensor) -> bool:
+    def can_all_reduce(self, t: torch.Tensor) -> bool:
         return (
             t.is_xpu
             and t.dtype in (torch.bfloat16, torch.float32)
             and t.is_contiguous()
             and t.numel() % 2 == 0
-            and 0 < t.numel() * t.element_size() <= self.max_all_reduce_bytes
+            and t.numel() > 0
         )
 
-    def should_all_gather(self, output: torch.Tensor, inp: torch.Tensor) -> bool:
+    def should_all_reduce(self, t: torch.Tensor) -> bool:
+        return (
+            self.can_all_reduce(t)
+            and t.numel() * t.element_size() <= self.max_all_reduce_bytes
+        )
+
+    def can_all_gather(self, output: torch.Tensor, inp: torch.Tensor) -> bool:
         nbytes = inp.numel() * inp.element_size()
         return (
             inp.is_xpu
@@ -239,15 +253,22 @@ class XpuSymmMemComm:
             and output.dtype == inp.dtype
             and output.numel() == inp.numel() * self.world
             and nbytes % 4 == 0
-            and 0 < nbytes <= self.max_all_gather_bytes
+            and nbytes > 0
         )
 
-    def _launch(self, inp, out, gather: bool):
+    def should_all_gather(self, output: torch.Tensor, inp: torch.Tensor) -> bool:
+        return (
+            self.can_all_gather(output, inp)
+            and inp.numel() * inp.element_size() <= self.max_all_gather_bytes
+        )
+
+    def _launch(self, inp, out, gather: bool, out_stride: int = 0):
         n_words = inp.numel() * inp.element_size() // 4
         _ll_collective_kernel[(triton.cdiv(n_words, self.BLOCK),)](
             inp.view(-1).view(torch.int32),
             out.view(-1).view(torch.int32),
             n_words,
+            out_stride or n_words,
             self.buf_ptrs,
             self.epochs,
             self.slot_words,
@@ -274,15 +295,40 @@ class XpuSymmMemComm:
             num_warps=self.NUM_WARPS,
         )
 
-    def all_reduce(self, inp: torch.Tensor, out: torch.Tensor = None) -> torch.Tensor:
-        out = inp if out is None else out
+    def _all_reduce_piece(self, inp: torch.Tensor, out: torch.Tensor):
         if inp.dtype == torch.bfloat16 and inp.numel() * 2 >= self.BF16X3_MIN_BYTES:
             self._launch_bf16_all_reduce(inp, out)
         else:
             self._launch(inp, out, gather=False)
+
+    def all_reduce(self, inp: torch.Tensor, out: torch.Tensor = None) -> torch.Tensor:
+        """All-reduce (``out`` may alias ``inp``). Tensors past
+        ``max_all_reduce_bytes`` are reduced in consecutive pieces."""
+        out = inp if out is None else out
+        n = inp.numel()
+        piece = (self.max_all_reduce_bytes // inp.element_size()) & ~1
+        if n <= piece:
+            self._all_reduce_piece(inp, out)
+            return out
+        flat_in, flat_out = inp.view(-1), out.view(-1)
+        for start in range(0, n, piece):
+            end = min(start + piece, n)
+            self._all_reduce_piece(flat_in[start:end], flat_out[start:end])
         return out
 
     def all_gather_into_tensor(self, output: torch.Tensor, inp: torch.Tensor):
         """Concat-style gather along dim 0 (rank-major), like
-        ``dist.all_gather_into_tensor``."""
-        self._launch(inp, output, gather=True)
+        ``dist.all_gather_into_tensor``. Inputs past one slot are gathered in
+        consecutive pieces, each written straight into every rank's block of
+        ``output``."""
+        n_words = inp.numel() * inp.element_size() // 4
+        if n_words <= self.slot_words:
+            self._launch(inp, output, gather=True)
+            return
+        in_words = inp.view(-1).view(torch.int32)
+        out_words = output.view(-1).view(torch.int32)
+        for start in range(0, n_words, self.slot_words):
+            end = min(start + self.slot_words, n_words)
+            self._launch(
+                in_words[start:end], out_words[start:], gather=True, out_stride=n_words
+            )

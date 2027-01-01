@@ -6,7 +6,8 @@ Run on 2 Intel GPUs:
 Checks eager and XPU-graph-replay results bit-for-bit against oneCCL
 (fp32-accumulated all-reduce rounded once to the input dtype; all-gather),
 for both all-reduce wire formats and past the 16-bit epoch wrap of the
-packed bf16 format.
+packed bf16 format; tensors past the slot sizes run in pieces (as inside XPU
+graph capture), directly and through ``XpuCommunicator``.
 """
 
 import os
@@ -14,6 +15,9 @@ import os
 import torch
 import torch.distributed as dist
 
+from sglang.srt.distributed.device_communicators.xpu_communicator import (
+    XpuCommunicator,
+)
 from sglang.srt.distributed.device_communicators.xpu_symm_mem_comm import (
     XpuSymmMemComm,
 )
@@ -110,9 +114,85 @@ def main():
     assert torch.equal(short_out, _ref_all_reduce(short))
     assert int(comm.bf16_epochs.max()) > 1 << 16
 
+    # Pieces: small slots, so these all span several one-shot collectives
+    # (odd tails, both all-reduce wire formats, fp32), eager and replayed.
+    small = XpuSymmMemComm(
+        dist.group.WORLD,
+        dev,
+        max_all_reduce_bytes=64 << 10,
+        max_all_gather_bytes=96 << 10,
+    )
+    cases = [
+        torch.randn(shape, device=dev, dtype=dtype)
+        for dtype in (torch.bfloat16, torch.float32)
+        for shape in ((37, 2048), (3, 124160), (1, 98306))
+    ]
+    for x in cases:
+        assert not small.should_all_reduce(x) and small.can_all_reduce(x)
+        assert torch.equal(small.all_reduce(x.clone()), _ref_all_reduce(x))
+        out = torch.empty(
+            (world * x.shape[0],) + x.shape[1:], dtype=x.dtype, device=dev
+        )
+        assert not small.should_all_gather(out, x) and small.can_all_gather(out, x)
+        small.all_gather_into_tensor(out, x)
+        assert torch.equal(out, _ref_all_gather(x, world))
+    ar_outs = [torch.empty_like(x) for x in cases]
+    ag_outs = [
+        torch.empty((world * x.shape[0],) + x.shape[1:], dtype=x.dtype, device=dev)
+        for x in cases
+    ]
+
+    def pieces():
+        for x, o, g in zip(cases, ar_outs, ag_outs):
+            small.all_reduce(x, o)
+            small.all_gather_into_tensor(g, x)
+
+    pieces()
+    torch.xpu.synchronize()
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        pieces()
+    for _ in range(10):
+        for x in cases:
+            x.normal_()
+        graph.replay()
+        torch.xpu.synchronize()
+        for x, o, g in zip(cases, ar_outs, ag_outs):
+            assert torch.equal(o, _ref_all_reduce(x))
+            assert torch.equal(g, _ref_all_gather(x, world))
+
+    # XpuCommunicator with its default limits: a DFLASH verify graph at bs 17
+    # gathers 136 x 62080 bf16 logits per rank (past the 16 MiB slot) and a
+    # 2 MiB all-reduce (past 1 MiB). Before, both went to oneCCL during capture
+    # and every replay returned stale data.
+    xc = XpuCommunicator(dist.group.WORLD, dev)
+    logits = torch.randn(136, 62080, device=dev, dtype=torch.bfloat16)
+    gathered = torch.empty(world * 136, 62080, device=dev, dtype=torch.bfloat16)
+    h_in = torch.randn(512, 2048, device=dev, dtype=torch.bfloat16)
+    h = torch.empty_like(h_in)
+
+    def verify_step():
+        assert xc.try_all_gather_into_tensor(gathered, logits)
+        h.copy_(h_in)
+        xc.all_reduce(h)
+
+    torch.xpu.synchronize()
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        verify_step()
+    for _ in range(10):
+        logits.normal_()
+        h_in.normal_()
+        graph.replay()
+        torch.xpu.synchronize()
+        assert torch.equal(gathered, _ref_all_gather(logits, world))
+        assert torch.equal(h, _ref_all_reduce(h_in))
+    # Eager, the large gather still takes oneCCL.
+    assert not xc.try_all_gather_into_tensor(gathered, logits)
+
     dist.barrier()
     if rank == 0:
-        print("XpuSymmMemComm: eager + graph replay OK")
+        print("XpuSymmMemComm: eager + graph replay OK (incl. pieces)")
     dist.destroy_process_group()
 
 

@@ -11,6 +11,8 @@ from torch.distributed import ProcessGroup
 
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.xpu.graph_runner.arc_allreduce_guard import (
+    ARC_LL256_MAX_BYTES,
+    is_arc_allreduce_enabled,
     record_arc_allreduce,
 )
 from sglang.srt.utils import is_xpu
@@ -92,25 +94,72 @@ class XpuCommunicator:
             return None
         return comm
 
+    @staticmethod
+    def _capturing() -> bool:
+        return torch.xpu.is_current_stream_capturing()
+
+    @staticmethod
+    def _not_capturable(op: str, t: torch.Tensor, reason: str) -> RuntimeError:
+        # oneCCL collectives issued during XPU graph capture are not recorded:
+        # the capture succeeds and every replay leaves stale data.
+        return RuntimeError(
+            f"XPU graph capture: {op} of a {tuple(t.shape)} {t.dtype} tensor "
+            f"({t.numel() * t.element_size()} bytes) has no graph-capturable "
+            f"path ({reason}); oneCCL would replay stale data. Disable the "
+            "decode graph or lower its max batch size."
+        )
+
     def all_reduce(self, x: torch.Tensor) -> torch.Tensor:
-        if self.symm_mem_comm is not None and self.symm_mem_comm.should_all_reduce(x):
-            self.symm_mem_comm.all_reduce(x)
-            return x
+        comm = self.symm_mem_comm
+        if comm is not None:
+            # Inside a graph any size goes through the symmetric-memory
+            # kernels; every rank captures the same sizes, so all agree.
+            if comm.should_all_reduce(x) or (
+                self._capturing() and comm.can_all_reduce(x)
+            ):
+                comm.all_reduce(x)
+                return x
+        if self._capturing() and not (
+            is_arc_allreduce_enabled() and x.nbytes <= ARC_LL256_MAX_BYTES
+        ):
+            raise self._not_capturable(
+                "all_reduce",
+                x,
+                (
+                    "symmetric-memory collectives are off"
+                    if comm is None
+                    else "needs a contiguous bf16/fp32 tensor of even numel"
+                ),
+            )
         xpu_all_reduce_in_place(x, self.group, self.world_size)
         return x
 
     def try_all_gather_into_tensor(
         self, output: torch.Tensor, input_: torch.Tensor
     ) -> bool:
-        """Graph-capturable all-gather; False if the caller must fall back."""
+        """Graph-capturable all-gather; False if the caller must fall back to
+        oneCCL (eager only: a capture with no capturable path raises)."""
         comm = self.symm_mem_comm
-        if comm is None or not comm.should_all_gather(output, input_):
-            return False
-        # Every rank sees the same size and capture state, so all take the
-        # same path. Eager, oneCCL's ring is 2.4x faster for 8 MiB inputs.
+        if self._capturing():
+            # Any size: inputs past one slot are gathered piece by piece.
+            if comm is None or not comm.can_all_gather(output, input_):
+                raise self._not_capturable(
+                    "all_gather_into_tensor",
+                    input_,
+                    (
+                        "symmetric-memory collectives are off"
+                        if comm is None
+                        else "needs contiguous same-dtype tensors of whole 32-bit words"
+                    ),
+                )
+            comm.all_gather_into_tensor(output, input_)
+            return True
+        # Eager, oneCCL's ring is 2.4x faster for 8 MiB inputs. Every rank sees
+        # the same size, so all take the same path.
         if (
-            input_.numel() * input_.element_size() > self.eager_all_gather_max_bytes
-            and not torch.xpu.is_current_stream_capturing()
+            comm is None
+            or not comm.should_all_gather(output, input_)
+            or input_.numel() * input_.element_size() > self.eager_all_gather_max_bytes
         ):
             return False
         comm.all_gather_into_tensor(output, input_)
