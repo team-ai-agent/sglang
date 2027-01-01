@@ -171,6 +171,35 @@ class TestXpuHyperConnectionInt8(CustomTestCase):
                     torch.xpu.synchronize()
                     torch.testing.assert_close(captured, eager, atol=0, rtol=0)
 
+    @torch.no_grad()
+    def test_preload_mix_configs_are_bitwise(self):
+        # Up to 64 rows the INT8 mix takes the preload up kernel; every row
+        # count must match the loop kernels bit for bit.
+        down = self.site.input_mix_weight_down
+        up = self.site.input_mix_weight_up
+        loop_cfgs = {
+            16: xpu_hc._MixConfig(16, 8, 64, 128, 8, 16, 32, 64, 8),
+            64: xpu_hc._MixConfig(32, 8, 64, 128, 16, 16, 32, 64, 4),
+        }
+        for rows in (1, 5, 8, 9, 16, 17, 31, 32, 33, 48, 64):
+            with self.subTest(rows=rows):
+                cfg = xpu_hc._mix_config_int8(rows, HC, LOWRANK)
+                self.assertTrue(cfg.up_preload)
+                xn = self._input(rows)
+                args = (xn, down.weight, up.weight, HC, HS)
+                scales = (down.weight_scale, up.weight_scale)
+                loop = loop_cfgs[16 if rows <= 16 else 64]
+                self.assertTrue(
+                    torch.equal(
+                        xpu_hc.hc_mix_xpu(*args, *scales),
+                        xpu_hc._hc_mix_run(*args, *scales, loop),
+                    )
+                )
+        # Other shapes keep the loop kernels.
+        self.assertFalse(xpu_hc._mix_config_int8(8, 2, LOWRANK).up_preload)
+        self.assertFalse(xpu_hc._mix_config_int8(8, HC, 512).up_preload)
+        self.assertFalse(xpu_hc._mix_config_int8(128, HC, LOWRANK).up_preload)
+
     def test_int8_support_needs_both_scales(self):
         down = self.site.input_mix_weight_down
         up = self.site.input_mix_weight_up

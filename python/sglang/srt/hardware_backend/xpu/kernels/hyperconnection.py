@@ -159,6 +159,85 @@ def _hc_up_mix_kernel(
 
 
 @triton.jit
+def _hc_up_mix_preload_kernel(
+    d_ptr,
+    w_ptr,
+    scale_ptr,
+    xn_ptr,
+    out_ptr,
+    M,
+    xn_row_stride,
+    out_row_stride,
+    HS: tl.constexpr,
+    R: tl.constexpr,
+    HC: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_J: tl.constexpr,
+    SCALED: tl.constexpr,
+):
+    # _hc_up_mix_kernel for HC == 4 with the whole low rank per tile, all of
+    # whose loads are issued before the first dot: the same dots, scales,
+    # roundings and gate accumulation order (bit-identical), with every weight
+    # tile in flight at once instead of one per branch.
+    tl.static_assert(HC == 4)
+    pid_m = tl.program_id(0)
+    pid_j = tl.program_id(1)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_j = pid_j * BLOCK_J + tl.arange(0, BLOCK_J)
+    mask = (offs_m < M)[:, None]
+    rows = offs_m.to(tl.int64)[:, None]
+    j0 = pid_j * BLOCK_J
+    w_desc = tl.make_tensor_descriptor(
+        w_ptr, shape=[HC * HS, R], strides=[R, 1], block_shape=[BLOCK_J, R]
+    )
+    d_desc = tl.make_tensor_descriptor(
+        d_ptr, shape=[M, R], strides=[R, 1], block_shape=[BLOCK_M, R]
+    )
+    w0 = w_desc.load([j0, 0])
+    w1 = w_desc.load([HS + j0, 0])
+    w2 = w_desc.load([2 * HS + j0, 0])
+    w3 = w_desc.load([3 * HS + j0, 0])
+    d = d_desc.load([pid_m * BLOCK_M, 0])
+    xn_p = xn_ptr + rows * xn_row_stride + offs_j[None, :]
+    x0 = tl.load(xn_p, mask=mask, other=0.0).to(tl.float32)
+    x1 = tl.load(xn_p + HS, mask=mask, other=0.0).to(tl.float32)
+    x2 = tl.load(xn_p + 2 * HS, mask=mask, other=0.0).to(tl.float32)
+    x3 = tl.load(xn_p + 3 * HS, mask=mask, other=0.0).to(tl.float32)
+    if SCALED:
+        s0 = tl.load(scale_ptr + offs_j)[:, None]
+        s1 = tl.load(scale_ptr + HS + offs_j)[:, None]
+        s2 = tl.load(scale_ptr + 2 * HS + offs_j)[:, None]
+        s3 = tl.load(scale_ptr + 3 * HS + offs_j)[:, None]
+    dt = tl.trans(d)
+    acc = tl.zeros((BLOCK_M, BLOCK_J), dtype=tl.float32)
+    u = tl.zeros((BLOCK_J, BLOCK_M), dtype=tl.float32)
+    u += tl.dot(w0.to(d.dtype), dt)
+    if SCALED:
+        u *= s0
+    acc += tl.sigmoid(tl.trans(u).to(out_ptr.dtype.element_ty).to(tl.float32)) * x0
+    u = tl.zeros((BLOCK_J, BLOCK_M), dtype=tl.float32)
+    u += tl.dot(w1.to(d.dtype), dt)
+    if SCALED:
+        u *= s1
+    acc += tl.sigmoid(tl.trans(u).to(out_ptr.dtype.element_ty).to(tl.float32)) * x1
+    u = tl.zeros((BLOCK_J, BLOCK_M), dtype=tl.float32)
+    u += tl.dot(w2.to(d.dtype), dt)
+    if SCALED:
+        u *= s2
+    acc += tl.sigmoid(tl.trans(u).to(out_ptr.dtype.element_ty).to(tl.float32)) * x2
+    u = tl.zeros((BLOCK_J, BLOCK_M), dtype=tl.float32)
+    u += tl.dot(w3.to(d.dtype), dt)
+    if SCALED:
+        u *= s3
+    acc += tl.sigmoid(tl.trans(u).to(out_ptr.dtype.element_ty).to(tl.float32)) * x3
+    tl.store(
+        out_ptr + rows * out_row_stride + offs_j[None, :],
+        (acc / HC).to(out_ptr.dtype.element_ty),
+        mask=mask,
+    )
+
+
+@triton.jit
 def _hc_combine_kernel(
     y_ptr,
     x_ptr,
@@ -243,6 +322,8 @@ class _MixConfig(NamedTuple):
     up_block_j: int
     up_block_r: int
     up_warps: int
+    # _hc_up_mix_preload_kernel (HC == 4, up_block_r == low rank).
+    up_preload: bool = False
 
 
 def _mix_config(rows: int) -> _MixConfig:
@@ -257,10 +338,19 @@ def _mix_config(rows: int) -> _MixConfig:
     return _MixConfig(64, 8, 64, 64, 4, 16, 32, 128, 4)
 
 
-def _mix_config_int8(rows: int) -> _MixConfig:
+def _mix_config_int8(rows: int, hc_count: int = 0, lowrank: int = 0) -> _MixConfig:
     # INT8 weights, tuned the same way (B70, whole mix per site in an XPU graph:
     # 18.6 vs 20.5 us for BF16 at 8 rows, 19.1 vs 23.1 at 32, even at 64-128,
     # 41.0 vs 39.4 at 192).
+    if rows <= 64 and hc_count == 4 and lowrank == 256:
+        # The preload up kernel, bit-identical to the loop configs below (their
+        # down tiles unchanged). Qwen4 TP2 decode at 8 rows (81 sites, unitrace):
+        # up 9.28 -> 7.81 us per site.
+        if rows <= 16:
+            return _MixConfig(16, 8, 64, 128, 8, 16, 8, 256, 4, True)
+        if rows <= 32:
+            return _MixConfig(32, 8, 64, 128, 16, 16, 8, 256, 2, True)
+        return _MixConfig(32, 8, 64, 128, 16, 16, 64, 256, 8, True)
     if rows <= 16:
         return _MixConfig(16, 8, 64, 128, 8, 16, 32, 64, 8)
     if rows <= 64:
@@ -350,12 +440,38 @@ def hc_mix_xpu(
 
     With INT8 ``w_down`` / ``w_up`` (``quantize_int8_per_row``), their fp32 row
     scales multiply each projection's fp32 dot before it is rounded."""
+    rows = hyper_input_normed.shape[0]
+    if w_down.dtype == torch.int8:
+        cfg = _mix_config_int8(rows, hc_count, w_down.shape[0])
+    else:
+        cfg = _mix_config(rows)
+    return _hc_mix_run(
+        hyper_input_normed,
+        w_down,
+        w_up,
+        hc_count,
+        hidden_size,
+        w_down_scale,
+        w_up_scale,
+        cfg,
+    )
+
+
+def _hc_mix_run(
+    hyper_input_normed: torch.Tensor,
+    w_down: torch.Tensor,
+    w_up: torch.Tensor,
+    hc_count: int,
+    hidden_size: int,
+    w_down_scale: Optional[torch.Tensor],
+    w_up_scale: Optional[torch.Tensor],
+    cfg: _MixConfig,
+) -> torch.Tensor:
     rows, k = hyper_input_normed.shape
     lowrank = w_down.shape[0]
     out = hyper_input_normed.new_empty((rows, hidden_size))
     if rows == 0:
         return out
-    cfg = _mix_config_int8(rows) if w_down.dtype == torch.int8 else _mix_config(rows)
     d = hyper_input_normed.new_empty((rows, lowrank))
     part = torch.empty(
         (cfg.down_splits, rows, lowrank),
@@ -395,6 +511,27 @@ def hc_mix_xpu(
         SCALED=w_down_scale is not None,
         num_warps=4,
     )
+    if cfg.up_preload:
+        _hc_up_mix_preload_kernel[
+            (triton.cdiv(rows, cfg.up_block_m), hidden_size // cfg.up_block_j)
+        ](
+            d,
+            w_up,
+            w_up_scale if w_up_scale is not None else d,
+            hyper_input_normed,
+            out,
+            rows,
+            hyper_input_normed.stride(0),
+            out.stride(0),
+            HS=hidden_size,
+            R=lowrank,
+            HC=hc_count,
+            BLOCK_M=cfg.up_block_m,
+            BLOCK_J=cfg.up_block_j,
+            SCALED=w_up_scale is not None,
+            num_warps=cfg.up_warps,
+        )
+        return out
     _hc_up_mix_kernel[
         (triton.cdiv(rows, cfg.up_block_m), hidden_size // cfg.up_block_j)
     ](
