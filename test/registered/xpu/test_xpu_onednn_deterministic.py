@@ -1,4 +1,5 @@
-"""make_onednn_deterministic: oneDNN's XPU matmul without atomic split-K, so the
+"""make_onednn_deterministic: oneDNN's XPU matmul without atomic split-K (opt-in,
+--enable-deterministic-inference or SGLANG_XPU_ONEDNN_DETERMINISTIC=1), so the
 Qwen4 hyper-connection down projection is bit-stable run to run."""
 
 import unittest
@@ -23,14 +24,19 @@ class TestXpuOnednnDeterministic(CustomTestCase):
     def tearDown(self):
         torch.backends.mkldnn.deterministic = self._flag
 
-    def test_env_switch(self):
+    def _enabled_after(self, deterministic_inference, env):
         torch.backends.mkldnn.deterministic = False
-        with envs.SGLANG_XPU_ONEDNN_DETERMINISTIC.override(False):
-            make_onednn_deterministic()
-        self.assertFalse(torch.backends.mkldnn.deterministic)
-        with envs.SGLANG_XPU_ONEDNN_DETERMINISTIC.override(True):
-            make_onednn_deterministic()
-        self.assertTrue(torch.backends.mkldnn.deterministic)
+        with envs.SGLANG_XPU_ONEDNN_DETERMINISTIC.override(env):
+            make_onednn_deterministic(deterministic_inference)
+        return torch.backends.mkldnn.deterministic
+
+    def test_off_by_default(self):
+        self.assertFalse(envs.SGLANG_XPU_ONEDNN_DETERMINISTIC.default)
+        self.assertFalse(self._enabled_after(False, False))
+
+    def test_switches(self):
+        self.assertTrue(self._enabled_after(True, False))
+        self.assertTrue(self._enabled_after(False, True))
 
     @torch.no_grad()
     def test_hc_down_projection_is_bit_stable(self):
@@ -38,8 +44,7 @@ class TestXpuOnednnDeterministic(CustomTestCase):
         # split-K pieces with atomics on B70.
         torch.manual_seed(0)
         w = (torch.randn(256, 8192, device="xpu") * 0.02).bfloat16()
-        with envs.SGLANG_XPU_ONEDNN_DETERMINISTIC.override(True):
-            make_onednn_deterministic()
+        make_onednn_deterministic(deterministic_inference=True)
         for rows in (300, 1040, 3300):
             with self.subTest(rows=rows):
                 x = torch.randn(rows, 8192, device="xpu").bfloat16()

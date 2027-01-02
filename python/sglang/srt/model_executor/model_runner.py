@@ -922,7 +922,9 @@ class ModelRunner:
                 make_onednn_deterministic,
             )
 
-            make_onednn_deterministic()
+            make_onednn_deterministic(
+                get_exec().deterministic.enable_deterministic_inference
+            )
         self.load_model()
         self._prepare_loaded_model()
 
