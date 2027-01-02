@@ -916,6 +916,13 @@ class ModelRunner:
         self.maybe_init_elastic_ep()
         self.init_token_oracle()
         self.sampler = create_sampler()
+        if self.device == "xpu":
+            # Before loading: load-time GEMMs and graph captures pick their kernels.
+            from sglang.srt.hardware_backend.xpu.onednn import (
+                make_onednn_deterministic,
+            )
+
+            make_onednn_deterministic()
         self.load_model()
         self._prepare_loaded_model()
 

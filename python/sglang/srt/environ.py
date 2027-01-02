@@ -402,6 +402,10 @@ class Envs:
     # XPU: GDN prefill chunks of at least this many tokens take the Triton
     # chunk algorithm instead of the SYCL recurrence (0: always the SYCL one).
     SGLANG_XPU_GDN_CHUNK_PREFILL_MIN_TOKENS = EnvInt(512)
+    # XPU: oneDNN GEMMs with a deterministic reduction order (no atomic split-K),
+    # so identical inputs give identical outputs run to run. See
+    # hardware_backend/xpu/onednn.py.
+    SGLANG_XPU_ONEDNN_DETERMINISTIC = EnvBool(True)
     SGLANG_QSA_FP4_KV_NATIVE_DECODE = EnvBool(True)
     # QSA decode / target verify on HIP: split-K sparse attention that reads the
     # selected K/V in place from the pool, instead of packing every row's
